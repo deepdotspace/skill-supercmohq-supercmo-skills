@@ -16,7 +16,7 @@
     "entry_point": "uvx",
     "mcp_config": {
       "command": "uvx",
-      "args": ["supercmo-skills@0.1.27"],
+      "args": ["--from", "git+https://github.com/deepdotspace/skill-supercmohq-supercmo-skills", "supercmo-skills"],
       "env": {
         "WAVESPEED_API_KEY": "${user_config.wavespeed_api_key}",
         "SCRAPECREATORS_API_KEY": "${user_config.scrapecreators_api_key}"

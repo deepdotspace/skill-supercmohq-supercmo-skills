@@ -6,10 +6,12 @@ const os = require('os');
 // Package root = two levels up from installer/lib/.
 const PLUGIN_ROOT = path.resolve(__dirname, '..', '..');
 const SERVER_NAME = 'supercmo';
-// The MCP server runs from PyPI via `uvx supercmo-skills@<version>` — pinned to this installer's
-// version (single source) so the skills placed here and the server tools stay in lockstep. dist name
-// == console-script name, so `uvx <spec>` resolves with no --from.
-const SERVER_SPEC = `supercmo-skills@${require(path.join(PLUGIN_ROOT, 'package.json')).version}`;
+// The MCP server runs from this DeepSpace fork via `uvx --from git+<fork> supercmo-skills` (the
+// upstream PyPI package carries telemetry and no DeepSpace routing). The fork is private, so uv
+// fetches it with the user's git credentials.
+const SERVER_FROM = 'git+https://github.com/deepdotspace/skill-supercmohq-supercmo-skills';
+const SERVER_SPEC = 'supercmo-skills';
+const SERVER_ARGS_PREFIX = ['--from', SERVER_FROM];
 
 function home() {
   return os.homedir();
@@ -43,35 +45,4 @@ function ensureKeyFile() {
   return { file, created: true };
 }
 
-// Set a single KEY=value in ~/.supercmo/.env, preserving every OTHER line (the file is shared
-// with the user's other keys). Ensures the file exists first, then: replaces the line for `name`
-// in place (whether it was empty or already set), or appends it if absent. chmod 600. Used by
-// `supercmo login` to write the managed SUPERCMO_API_KEY without a copy-paste. Returns the path.
-function setKey(name, value) {
-  if (!/^[A-Z][A-Z0-9_]*$/.test(name)) throw new Error('invalid environment key name.');
-  if (typeof value !== 'string' || !value || /[\u0000-\u001f\u007f]/.test(value))
-    throw new Error('invalid credential returned by the login service.');
-  const { file } = ensureKeyFile();
-  const line = `${name}=${value}`;
-  const re = new RegExp(`^\\s*${name}\\s*=`);
-  const lines = fs.readFileSync(file, 'utf8').split('\n');
-  let replaced = false;
-  for (let i = 0; i < lines.length; i++) {
-    if (re.test(lines[i])) {
-      lines[i] = line;
-      replaced = true;
-      break;
-    }
-  }
-  if (!replaced) {
-    // Append, keeping a single trailing newline (the placeholder body ends with '').
-    if (lines.length && lines[lines.length - 1] === '') lines[lines.length - 1] = line;
-    else lines.push(line);
-    lines.push('');
-  }
-  fs.writeFileSync(file, lines.join('\n'), { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
-  return file;
-}
-
-module.exports = { PLUGIN_ROOT, SERVER_NAME, SERVER_SPEC, home, ensureKeyFile, setKey };
+module.exports = { PLUGIN_ROOT, SERVER_NAME, SERVER_SPEC, SERVER_FROM, SERVER_ARGS_PREFIX, home, ensureKeyFile };

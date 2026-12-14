@@ -7,7 +7,8 @@
 > - Speech and voice lists go through DeepSpace's ElevenLabs integration; transcription uses ElevenLabs Scribe v2 on fal; image and video analysis use Gemini Flash through OpenRouter on fal; URL reads use DeepSpace's Firecrawl.
 > - Removed the opt-out usage telemetry (`telemetry.py`, its call sites, `TELEMETRY.md` and the install notice).
 > - Removed the hosted-product promo and the "sign in and buy SuperCMO credits" setup path from the docs and setup hints.
-> - The Claude Code plugin now runs this fork's own MCP server (`uvx --from ${CLAUDE_PLUGIN_ROOT}`), not the upstream PyPI package.
+> - The Claude Code plugin now runs this fork's own MCP server (`uvx --from ${CLAUDE_PLUGIN_ROOT}`), not the upstream PyPI package. The Codex, Gemini, `.mcpb` and multi-host installer configs run it from this fork's git URL.
+> - Removed the paid SuperCMO proxy lane and the `supercmo login` command: with no DeepSpace login, every call fails with the DeepSpace setup hint instead of falling back to SuperCMO.
 
 <div align="center">
 
@@ -224,8 +225,7 @@ server runs via `uvx`, which provisions Python and the server for you (nothing t
 root `pyproject.toml` / `package.json` are packaging scaffolding — you don't build anything by hand to
 run or contribute to the skills.
 
-**This fork** installs from a clone, so the MCP server is this repo's code (the upstream npx
-installer, Codex plugin and `.mcpb` bundle still fetch the upstream PyPI package):
+**This fork** installs from a clone, so the MCP server is this repo's code:
 
 ```bash
 git clone https://github.com/deepdotspace/skill-supercmohq-supercmo-skills
@@ -234,7 +234,8 @@ claude plugin install supercmo@superCMO-skills
 ```
 
 Any other MCP host: point it at `uvx --from /path/to/skill-supercmohq-supercmo-skills supercmo-skills`
-and copy `skills/` into the host's skills folder.
+(or `uvx --from git+https://github.com/deepdotspace/skill-supercmohq-supercmo-skills supercmo-skills`,
+which needs git access to this private repo) and copy `skills/` into the host's skills folder.
 
 ## Set up
 
@@ -268,8 +269,8 @@ These skills run inside your agent. Exactly what happens:
 * **No vendor keys.** Model and data calls run through your logged-in `deepspace` CLI; nothing routes
   through SuperCMO. The optional WaveSpeed and ScrapeCreators keys stay in `~/.supercmo/.env` (or your
   host's MCP config `env` / your shell) and go directly to those vendors.
-* **The MCP server is local + minimal.** A stdlib-only Python package (`supercmo-skills` on PyPI, source
-  in `scripts/supercmo_skills/mcp/`), fetched and run on demand via `uvx supercmo-skills@<version>` — it
+* **The MCP server is local + minimal.** A stdlib-only Python package (source in
+  `scripts/supercmo_skills/mcp/`), run on demand via `uvx --from <this repo> supercmo-skills` — it
   runs on your machine, launched by your host, and starts only when your host enables the plugin.
 * **Dry-run everything.** Generation tools support `dry_run` - a free preview of the exact request
   (keys masked), no API call.
@@ -307,8 +308,6 @@ The skill files, scripts, and MCP server in this repository are Apache-2.0. The 
 product (`getsupercmo.ai`) is a separate service governed by its own terms.
 
 <div align="center">
-
-If SuperCMO saved you time, a ⭐ helps others find it.
 
 Built by [SuperCMO](https://getsupercmo.ai) · [Report an issue](https://github.com/SupercmoHQ/superCMO-skills/issues)
 

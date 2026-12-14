@@ -1,11 +1,11 @@
 {
   "name": "supercmo",
   "version": "0.1.27",
-  "description": "Marketing media generation — image, video, voice — for AI agents. BYO keys.",
+  "description": "Marketing media generation — image, video, voice — for AI agents. Runs through DeepSpace.",
   "mcpServers": {
     "supercmo": {
       "command": "uvx",
-      "args": ["supercmo-skills@0.1.27"]
+      "args": ["--from", "git+https://github.com/deepdotspace/skill-supercmohq-supercmo-skills", "supercmo-skills"]
     }
   }
 }
