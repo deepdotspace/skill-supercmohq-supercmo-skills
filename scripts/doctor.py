@@ -22,8 +22,12 @@ from supercmo_skills import readiness  # noqa: E402
 def main():
     check = "--check" in sys.argv[1:]
     st = readiness.status(check=check)
-    print("SuperCMO doctor — media keys\n")
+    print("SuperCMO doctor — setup\n")
     print(f"  source: {st['source']}\n")
+    d = st["deepspace"]
+    print(f"  {'✓' if d['ready'] else '·'} {'DeepSpace':<22} {'ready' if d['ready'] else 'missing':<8} {d['enables']}")
+    if not d["ready"]:
+        print(f"      → {d['setup']}")
 
     for p in st["providers"]:
         mark = "✓" if p["set"] else "·"
@@ -34,15 +38,10 @@ def main():
             line += f"   [{p['probe']}]"
         print(line)
 
-    m = st["managed"]
-    print(f"  {'✓' if m['set'] else '·'} {m['env_var']:<22} {'set' if m['set'] else 'missing':<8} {m['note']}")
-    if not m["set"]:
-        print(f"      → {m['setup']}")
-
-    print("\n  capabilities ready with current keys:")
+    print("\n  capabilities ready now:")
     for cap in ("image", "video", "audio"):
         s = st["capabilities"][cap]
-        print(f"    {'✓' if s else '✗'} {cap:<6} ({s or 'no key'})")
+        print(f"    {'✓' if s else '✗'} {cap:<6} ({s or 'not set up'})")
 
     print(f"\n  {st['hint']}")
     return 0

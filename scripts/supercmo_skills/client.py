@@ -17,10 +17,6 @@ import uuid
 import supercmo_env
 
 from . import catalog, paths, research_shape
-try:
-    from . import telemetry as _telemetry  # anonymous, opt-out usage counts; never required
-except ImportError:  # only an absent module degrades; a bug inside telemetry must surface, not hide
-    _telemetry = None
 from .providers import elevenlabs as _elevenlabs
 from .providers import fal as _fal
 from .providers import firecrawl as _firecrawl
@@ -63,11 +59,16 @@ _POLL_INTERVAL = 3           # first inter-poll sleep
 _POLL_INTERVAL_MAX = 15      # backoff ceiling
 
 
+def _key(provider):
+    """The vendor key a provider reads, or None for the providers that run through DeepSpace."""
+    return os.environ.get(provider.BYOK_ENV) if provider.BYOK_ENV else None
+
+
 def _preferred_first(routes):
-    """`routes` reordered so the `SUPERCMO_MEDIA_PROVIDER` lane, if named and known, is tried first.
-    An unset or unrecognised value leaves catalog order alone — pinning a lane must never be able to
-    fail a generation, only to change which key gets used when several would serve."""
-    want = (os.environ.get(_PROVIDER_OVERRIDE_ENV) or "").strip().lower()
+    """`routes` reordered so the `SUPERCMO_MEDIA_PROVIDER` lane is tried first. Unset, it is the fal
+    lane, which runs through DeepSpace. An unrecognised value leaves catalog order alone — pinning a
+    lane must never be able to fail a generation, only to change which route serves."""
+    want = (os.environ.get(_PROVIDER_OVERRIDE_ENV) or "fal").strip().lower()
     if not want:
         return routes
     if want not in _PROVIDERS:
@@ -106,18 +107,18 @@ _select_route = select_route   # internal alias (the image/video/audio callers b
 
 
 def _setup_hint(capability, model):
-    """Two setup paths, managed first, for a no-key generation error. Names the BYO keys that would
-    serve this model for the BYOK option."""
+    """Setup hint for a no-route error: DeepSpace for the vendors it carries, else the BYO key."""
     keys = []
     for route in catalog.routes_of(capability, model):
         provider = _PROVIDERS.get(route["provider"])
-        if provider is not None and provider.BYOK_ENV not in keys:
+        if provider is None:
+            continue
+        if provider.BYOK_ENV is None:
+            return supercmo_env.DEEPSPACE_SETUP_HINT
+        if provider.BYOK_ENV not in keys:
             keys.append(provider.BYOK_ENV)
     byo = " or ".join(keys) if keys else "a vendor key"
-    return ("No key for this yet. Two options: (A) Managed — run "
-            "`npx --yes @supercmo/skills@0.1.27 login` to sign in and pay per use; or "
-            f"(B) bring your own {byo} — add it to ~/.supercmo/.env. Then retry. A key is required "
-            "to generate. Ask the user which option they want; don't run login unless they choose managed.")
+    return f"No key for this yet. Add {byo} to ~/.supercmo/.env, then retry."
 
 
 # ------------------------------------------------------------------ image ref helpers
@@ -187,59 +188,9 @@ def _encode_refs(refs):
         return None, {"ok": False, "error": f"reference not readable: {name}"}
 
 
-# capability -> the public tool name, so telemetry speaks one vocabulary across every surface.
-_CAP_TOOL = {"image": "image_generate", "video": "video_generate", "tts": "text_to_speech",
-             "extract": "url_extraction", "analysis": "image_analysis"}
-_ROUTE_LABEL = {"direct": "byok", "proxy": "proxy"}
-
-
-def _error_code(result, err_cls):
-    """A NORMALIZED failure reason from our own fixed vocabulary — NEVER the raw error text
-    (vendor messages / interpolated user input can leak through it)."""
-    if err_cls:
-        return err_cls
-    if not isinstance(result, dict) or result.get("ok"):
-        return None
-    e = str(result.get("error") or "").lower()
-    if "no_provider" in e:
-        return "no_provider_configured"
-    if "unknown" in e and "model" in e:
-        return "unknown_model"
-    if "insufficient_credits" in e or " 402" in e:
-        return "insufficient_credits"
-    if "reference image" in e or "accepts at most" in e:
-        return "refs_exceeded"
-    if "unsupported" in e:
-        return "unsupported_param"
-    if "required" in e:
-        return "missing_param"
-    if "rate" in e and "limit" in e:
-        return "rate_limited"
-    if "timeout" in e or "timed out" in e:
-        return "timeout"
-    return "provider_error"   # generic bucket — never the raw text
-
-
-def _record_usage(capability, model, provider_name, kind, t0, result, err_cls):
-    """Anonymous usage count from the one dispatch every surface funnels through — carries
-    byok-vs-proxy, vendor, model, and a NORMALIZED error code (never raw error text).
-    Wrapped so a telemetry fault can never break a generation."""
-    if _telemetry is None:
-        return
-    try:
-        ok = bool(isinstance(result, dict) and result.get("ok"))
-        _telemetry.record(_CAP_TOOL.get(capability, capability), ok,
-                          int((time.monotonic() - t0) * 1000),
-                          model_id=model, provider=provider_name,
-                          route=_ROUTE_LABEL.get(kind, "none"),
-                          error_class=err_cls, error_code=_error_code(result, err_cls))
-    except Exception:
-        pass
-
-
 def _dispatch(capability, model, inp, kind, provider, route, dry_run, spec_attr, gen_attr,
               proxy_timeout=120, call_id=None):
-    """Shared direct/proxy dispatch for every capability — and the single telemetry choke point.
+    """Shared direct/proxy dispatch for every capability.
     proxy_timeout bounds the managed HTTP call (video blocks server-side on the vendor queue)."""
     if kind == "direct" and dry_run:
         payload = {"model": model, **inp}
@@ -250,25 +201,15 @@ def _dispatch(capability, model, inp, kind, provider, route, dry_run, spec_attr,
         return {"ok": True, "_dry_run": True, "route": "proxy", "model": model,
                 "request": supercmo_env.proxy_spec(capability, body)}
 
-    # Real call (dry_run previews are not usage). Telemeter every outcome, all surfaces.
-    _prov = route.get("provider") if isinstance(route, dict) else None  # vendor (direct); None on proxy
-    _t0 = time.monotonic()
-    try:
-        if kind == "direct":
-            payload = {"model": model, **inp}
-            result = getattr(provider, gen_attr)(route, payload, os.environ.get(provider.BYOK_ENV))
-        elif kind == "proxy":
-            body = {"model": model, "input": inp}
-            result = supercmo_env.proxy_request(
-                capability, body, call_id=call_id or uuid.uuid4().hex, timeout=proxy_timeout
-            )
-        else:
-            result = {"ok": False, "error": "no_provider_configured", "hint": _setup_hint(capability, model)}
-    except Exception as e:
-        _record_usage(capability, model, _prov, kind, _t0, None, type(e).__name__)
-        raise
-    _record_usage(capability, model, _prov, kind, _t0, result, None)
-    return result
+    if kind == "direct":
+        payload = {"model": model, **inp}
+        return getattr(provider, gen_attr)(route, payload, _key(provider))
+    if kind == "proxy":
+        body = {"model": model, "input": inp}
+        return supercmo_env.proxy_request(
+            capability, body, call_id=call_id or uuid.uuid4().hex, timeout=proxy_timeout
+        )
+    return {"ok": False, "error": "no_provider_configured", "hint": _setup_hint(capability, model)}
 
 
 # ------------------------------------------------------------------ local persistence
@@ -375,7 +316,7 @@ def _submit(capability, model, inp, kind, provider, route, call_id=None):
     answer synchronously). Returns the raw submit/response dict (see _submit_or_run for handling)."""
     if kind == "direct":
         payload = {"model": model, **inp}
-        return getattr(provider, f"{capability}_submit")(route, payload, os.environ.get(provider.BYOK_ENV))
+        return getattr(provider, f"{capability}_submit")(route, payload, _key(provider))
     if kind == "proxy":
         return supercmo_env.proxy_submit(capability, {"model": model, "input": inp},
                                          call_id=call_id or uuid.uuid4().hex,
@@ -409,11 +350,12 @@ def _poll_once(handle):
         return {"ok": False, "error": "invalid job handle",
                 "hint": f"unknown provider {handle.get('provider')!r} on this job handle."}
     supercmo_env.reload_keys()               # late-bind the vendor key, as the managed rejoin path does
-    key = os.environ.get(provider.BYOK_ENV)
-    if not key:                              # the job belongs to whichever vendor submitted it, so
-        return {"ok": False, "error": "no_provider_configured",     # only THAT key can rejoin it
-                "hint": f"set {provider.BYOK_ENV} (the key that submitted this job) and retry."}
-    return getattr(provider, f"{cap}_status")(handle.get("status_url"), handle.get("response_url"), key)
+    if not provider.is_available():          # the job belongs to whichever route submitted it, so
+        return {"ok": False, "error": "no_provider_configured",     # only THAT route can rejoin it
+                "hint": (f"set {provider.BYOK_ENV} (the key that submitted this job) and retry."
+                         if provider.BYOK_ENV else supercmo_env.DEEPSPACE_SETUP_HINT)}
+    return getattr(provider, f"{cap}_status")(handle.get("status_url"), handle.get("response_url"),
+                                              _key(provider))
 
 
 def _finalize(handle, status):
@@ -467,7 +409,7 @@ def _submit_or_run(capability, model, inp, kind, provider, route, output_dir, wa
         return {"ok": False, "error": "no_provider_configured", "hint": _setup_hint(capability, model)}
     if kind == "direct" and not hasattr(provider, f"{capability}_submit"):   # synchronous vendor
         payload = {"model": model, **inp}
-        res = getattr(provider, f"{capability}_generate")(route, payload, os.environ.get(provider.BYOK_ENV))
+        res = getattr(provider, f"{capability}_generate")(route, payload, _key(provider))
         if adjusted and isinstance(res, dict):
             res["duration_adjusted"] = adjusted
         return _persist_media(res, output_dir, capability)
@@ -746,7 +688,7 @@ def list_voices(search=None, gender=None, accent=None, age=None, use_case=None, 
         return {"ok": False, "error": "no_provider_configured",
                 "hint": _setup_hint("audio", catalog.default_model("audio"))}
     voices, problem = provider.list_voices(
-        os.environ.get(provider.BYOK_ENV), search=search, limit=limit,
+        _key(provider), search=search, limit=limit,
         gender=gender, accent=accent, age=age, use_case=use_case, language=language)
     if voices is None:                       # the list could not be read at all
         return {"ok": False, "error": "no_voices_available", "hint": problem}
@@ -977,7 +919,7 @@ def generate_managed(capability, model, inp):
     client does — including the video endpoint — then runs the provider with the SERVER key (read
     from the resolved provider's BYOK_ENV in the process environment, the same key select_route
     required). Returns the provider's raw result dict, or {ok: False, error, hint} on a resolution
-    failure. No telemetry, no persistence, no dry-run: the proxy owns billing + delivery. `inp` is
+    failure. No persistence, no dry-run: the proxy owns billing + delivery. `inp` is
     the semantic input the client posts to the proxy ({prompt, ...}; media refs already data-URI-encoded).
 
     Provider method names are NOT uniformly `<cap>_generate`: analysis dispatches to
@@ -991,7 +933,7 @@ def generate_managed(capability, model, inp):
         return {"ok": False, "error": "unsafe_reference",
                 "hint": f"managed generation accepts only http(s) URLs or data: URIs for `{bad}` — a "
                         "local path or file:// is not allowed server-side."}
-    key = os.environ.get(provider.BYOK_ENV)
+    key = _key(provider)
     if capability == "video":
         populated = {f for f in _VIDEO_MEDIA_FIELDS if inp.get(f)}
         ep, route = _resolve_video(route, populated)
@@ -1056,7 +998,7 @@ def list_voices_managed(filters):
                 "hint": "the managed audio provider is not configured server-side."}
     f = filters or {}
     voices, problem = provider.list_voices(
-        os.environ.get(provider.BYOK_ENV), search=f.get("search"), limit=int(f.get("limit") or 8),
+        _key(provider), search=f.get("search"), limit=int(f.get("limit") or 8),
         gender=f.get("gender"), accent=f.get("accent"), age=f.get("age"),
         use_case=f.get("use_case"), language=f.get("language"))
     if voices is None:
@@ -1068,8 +1010,12 @@ def list_voices_managed(filters):
 
 
 if __name__ == "__main__":
-    _KEYS = ("WAVESPEED_API_KEY", "FAL_KEY", "ELEVENLABS_API_KEY", "GEMINI_API_KEY",
-             "FIRECRAWL_API_KEY", "SUPERCMO_API_KEY", _PROVIDER_OVERRIDE_ENV)
+    _KEYS = ("WAVESPEED_API_KEY", "SCRAPECREATORS_API_KEY", "SUPERCMO_API_KEY", _PROVIDER_OVERRIDE_ENV)
+
+    def _ds(ready):
+        """Stand in for a logged-in (or absent) DeepSpace CLI — the route fal, ElevenLabs, Gemini
+        and Firecrawl run on."""
+        supercmo_env._DEEPSPACE_READY = ready
 
     # Route tests below build their own credential states in os.environ. Keep the user's
     # ~/.supercmo/.env from repopulating those keys between _clear() and a route lookup.
@@ -1078,22 +1024,23 @@ if __name__ == "__main__":
     def _clear():
         for k in _KEYS:
             os.environ.pop(k, None)
+        _ds(False)
 
     _clear()
     assert image_generate("x", dry_run=True)["error"] == "no_provider_configured"
     assert video_generate("x", dry_run=True)["error"] == "no_provider_configured"
     assert audio_generate("hi", voice="V"*20, dry_run=True)["error"] == "no_provider_configured"
 
-    _clear(); os.environ["FAL_KEY"] = "k"      # fal alone still serves image / video, unchanged
+    _clear(); _ds(True)      # DeepSpace alone serves image / video / audio
     assert image_generate("x", model="nano-banana", dry_run=True)["route"] == "fal"
     assert image_generate("x", model="grok-imagine", dry_run=True)["route"] == "fal"
     assert video_generate("x", model="seedance-2.0", dry_run=True)["route"] == "fal"
     assert video_generate("x", model="grok-imagine-video", dry_run=True)["route"] == "fal"
     assert image_generate("x", model="gpt-image-2", dry_run=True)["route"] == "fal"
     assert max_parallel("image", "nano-banana") == 8            # fal's ceiling
-    # no fal route for audio — a fal-only user is told which key to set
-    assert audio_generate("hi", voice="V"*20, dry_run=True)["error"] == "no_provider_configured"
-    assert "ELEVENLABS_API_KEY" in audio_generate("hi", voice="V"*20, dry_run=True)["hint"]
+    assert audio_generate("hi", voice="V"*20, dry_run=True)["route"] == "elevenlabs"
+    _clear()                                   # nothing set up → the DeepSpace setup hint
+    assert "deepspace auth login" in image_generate("x", dry_run=True)["hint"]
 
     # ---- wavespeed is the primary image/video lane; fal serves when it's the only key ----
     _clear(); os.environ["WAVESPEED_API_KEY"] = "k"
@@ -1135,33 +1082,32 @@ if __name__ == "__main__":
                           reference_audios=["https://x/t.mp3"],
                           dry_run=True)["request"]["body"]["audio"] == "https://x/t.mp3"
 
-    # ---- both keys: catalog order wins, and SUPERCMO_MEDIA_PROVIDER overrides it ----
-    os.environ["FAL_KEY"] = "k"
-    assert image_generate("x", model="nano-banana", dry_run=True)["route"] == "wavespeed"
-    assert video_generate("x", model="seedance-2.0", dry_run=True)["route"] == "wavespeed"
-    os.environ[_PROVIDER_OVERRIDE_ENV] = "fal"
+    # ---- both: DeepSpace (fal) leads, and SUPERCMO_MEDIA_PROVIDER overrides it ----
+    _ds(True)
     assert image_generate("x", model="nano-banana", dry_run=True)["route"] == "fal"
     assert video_generate("x", model="seedance-2.0", dry_run=True)["route"] == "fal"
-    assert video_generate("x", model="seedance-2.0", dry_run=True)["request"]["url"].startswith(
-        "https://queue.fal.run/")                              # pinned lane really is fal's API
+    assert video_generate("x", model="seedance-2.0", dry_run=True)["request"]["deepspace"] == \
+        "fal/run-model"                                        # the fal lane really is DeepSpace
+    os.environ[_PROVIDER_OVERRIDE_ENV] = "wavespeed"
+    assert image_generate("x", model="nano-banana", dry_run=True)["route"] == "wavespeed"
+    assert video_generate("x", model="seedance-2.0", dry_run=True)["route"] == "wavespeed"
     os.environ[_PROVIDER_OVERRIDE_ENV] = "nonsense"            # unknown value must never fail a call
     assert image_generate("x", model="nano-banana", dry_run=True)["route"] == "wavespeed"
     os.environ.pop(_PROVIDER_OVERRIDE_ENV)
     # pinning a lane whose key is absent falls through to the one that IS configured
-    _clear(); os.environ["FAL_KEY"] = "k"; os.environ[_PROVIDER_OVERRIDE_ENV] = "wavespeed"
+    _clear(); _ds(True); os.environ[_PROVIDER_OVERRIDE_ENV] = "wavespeed"
     assert image_generate("x", model="nano-banana", dry_run=True)["route"] == "fal"
     _clear()
 
-    os.environ["ELEVENLABS_API_KEY"] = "k"
+    _ds(True)
     _V = "EXAVITQu4vr4xnSDxMaL"                # an id-shaped voice, as list_voices returns
     for _m in ("eleven-v3", "eleven-multilingual-v2", "eleven-flash-v2.5"):
         assert audio_generate("hi", voice=_V, model=_m, dry_run=True)["route"] == "elevenlabs", _m
-    _spec = audio_generate("hi", voice=_V, stability=0.4, speed=1.1, format="wav",
-                           dry_run=True)["request"]
-    assert _spec["url"].endswith("output_format=wav_44100") and _V in _spec["url"], _spec
+    _spec = audio_generate("hi", voice=_V, stability=0.4, format="wav", dry_run=True)["request"]
+    assert _spec["body"]["output_format"] == "pcm_44100" and _spec["body"]["voice_id"] == _V, _spec
     assert _spec["body"]["model_id"] == "eleven_v3", _spec           # default alias -> vendor id
-    assert _spec["body"]["voice_settings"] == {"stability": 0.4, "speed": 1.1}, _spec
-    assert _spec["headers"]["xi-api-key"] == "***", _spec            # key never leaks into a dry run
+    assert _spec["body"]["voice_settings"] == {"stability": 0.4}, _spec
+    assert audio_generate("hi", voice=_V, speed=1.1, dry_run=True)["error"].startswith("speed")
     # there is NO default voice — omitting it is an error, not a silent stock read
     _nv = audio_generate("hi", dry_run=True)
     assert _nv["error"] == "voice is required." and "list_voices" in _nv["hint"], _nv
@@ -1174,10 +1120,9 @@ if __name__ == "__main__":
     assert audio_generate("hi", voice=_V, format="flac", dry_run=True)["supported"] == catalog.AUDIO_FORMATS
     assert audio_generate("   ", voice=_V, dry_run=True)["error"].startswith("text is required")
     # out-of-range 0-1 knobs snap and are reported rather than reaching the vendor
-    _a = audio_generate("hi", voice=_V, stability=5, style=-2, speed=9, dry_run=True)
+    _a = audio_generate("hi", voice=_V, stability=5, style=-2, dry_run=True)
     assert _a["adjusted"]["stability"] == {"requested": 5.0, "used": 1.0}, _a
-    assert _a["adjusted"]["speed"] == {"requested": 9.0, "used": 1.2}, _a   # speed has its own band
-    assert _a["request"]["body"]["voice_settings"] == {"stability": 1.0, "style": 0.0, "speed": 1.2}, _a
+    assert _a["request"]["body"]["voice_settings"] == {"stability": 1.0, "style": 0.0}, _a
     # a non-numeric knob is an error, not an unhandled TypeError out of the library
     assert audio_generate("hi", voice=_V, stability="Creative", dry_run=True)["error"] == (
         "stability must be a number; got 'Creative'.")
@@ -1195,9 +1140,9 @@ if __name__ == "__main__":
     finally:
         supercmo_env.proxy_request = _real_pr
     # list_voices_managed: server-side discovery with the server key (stub the provider)
-    _clear(); os.environ["ELEVENLABS_API_KEY"] = "srvkey"
+    _clear(); _ds(True)
     _real_lv = _elevenlabs.list_voices
-    _elevenlabs.list_voices = lambda key, **kw: ([{"voice_id": "acct1"}], None) if key == "srvkey" else (None, "bad key")
+    _elevenlabs.list_voices = lambda key, **kw: ([{"voice_id": "acct1"}], None)
     try:
         _r = list_voices_managed({"search": "warm", "limit": 3})
         assert _r["ok"] and _r["voices"][0]["voice_id"] == "acct1", _r
@@ -1224,7 +1169,7 @@ if __name__ == "__main__":
     _clear()
 
     # image ref cap: exceeding a fal route's max_refs → actionable error
-    _clear(); os.environ["FAL_KEY"] = "k"
+    _clear(); _ds(True)
     r = image_generate("x", model="nano-banana", reference_images=[f"https://e/{i}.png" for i in range(5)], dry_run=True)
     assert "at most 4" in r.get("error", ""), r
 
@@ -1232,45 +1177,44 @@ if __name__ == "__main__":
     _clear()
     assert url_extraction("https://x/p", dry_run=True)["error"] == "no_provider_configured"
     assert url_extraction("not a url")["error"].startswith("url must be")
-    os.environ["FIRECRAWL_API_KEY"] = "k"
+    _ds(True)
     _rx = url_extraction("https://x/p", prompt="get name", dry_run=True)
     assert _rx["route"] == "firecrawl", _rx
-    # a prompt asks for the JSON reader alone: branding would bypass Firecrawl's cache
-    assert _rx["request"]["body"]["formats"] == [{"type": "json", "prompt": "get name"}], _rx
-    # no prompt or schema: the page's own text with its branding and a screenshot
-    _rp = url_extraction("https://x/p", dry_run=True)
-    assert _rp["request"]["body"]["formats"][:2] == ["markdown", "branding"], _rp
+    # DeepSpace's scrape has no JSON reader: every read is the page's text, branding and a screenshot
+    assert _rx["request"]["body"]["formats"] == ["markdown", "branding", "screenshot"], _rx
 
-    # analysis: BYO gemini serves it (vision via generateContent)
+    # analysis: Gemini vision through DeepSpace's OpenRouter router
     _clear()
     assert image_analysis("https://x/i.png", dry_run=True)["error"] == "no_provider_configured"
-    os.environ["GEMINI_API_KEY"] = "k"
+    _ds(True)
     a = image_analysis("https://x/i.png", prompt="what is it?", dry_run=True)
-    assert a["route"] == "gemini" and a["request"]["url"].endswith(":generateContent"), a
+    assert a["route"] == "gemini" and a["request"]["body"]["model_id"] == "openrouter/router/vision", a
 
     # ---- long-running jobs: submit → pending handle → rejoin (stub the network) ----
-    _clear(); os.environ["FAL_KEY"] = "k"
+    _clear(); _ds(True)
     _real = supercmo_env._request
+    _real_invoke = supercmo_env.deepspace_invoke
     _script = []
 
     def _stub(method, url, body=None, headers=None, timeout=120, retries=None):
         return _script.pop(0)
     supercmo_env._request = _stub
+    supercmo_env.deepspace_invoke = lambda target, body, **kw: _script.pop(0)
     try:
         # wait=False → a well-formed pending handle, no polling
-        _script[:] = [({"request_id": "r1", "status_url": "https://q/s", "response_url": "https://q/r"}, 200, None)]
+        _script[:] = [{"ok": True, "data": {"jobId": "r1"}}]
         h = video_generate("a cat walking", model="seedance-2.0", wait=False)
         assert h["status"] == "pending" and h["provider"] == "fal" and h["capability"] == "video", h
-        assert h["status_url"] == "https://q/s" and h["response_url"] == "https://q/r" and h["model"] == "seedance-2.0", h
+        assert h["request_id"] == "r1" and h["status_url"] == "r1" and h["model"] == "seedance-2.0", h
 
         # job_status(wait=False) while still running → the same pending handle back
-        _script[:] = [({"status": "IN_PROGRESS"}, 200, None)]
+        _script[:] = [{"ok": True, "data": {"status": "IN_PROGRESS"}}]
         again = job_status(h, wait=False)
         assert again is h, again
 
         # job_status(wait=False) once completed → finalized video (persist is best-effort; url present)
-        _script[:] = [({"status": "COMPLETED"}, 200, None),
-                      ({"video": {"url": "https://cdn/v.mp4", "duration": 6}}, 200, None)]
+        _script[:] = [{"ok": True, "data": {"status": "COMPLETED",
+                                            "output": {"video": {"url": "https://cdn/v.mp4", "duration": 6}}}}]
         done = job_status(h, wait=False)
         assert done["ok"] and done["model"] == "seedance-2.0" and done["video"]["url"] == "https://cdn/v.mp4", done
 
@@ -1279,11 +1223,11 @@ if __name__ == "__main__":
         assert not bad["ok"] and bad["error"] == "invalid job handle", bad
 
         # image is queued too: wait=False → image handle; rejoin once completed → images list
-        _script[:] = [({"request_id": "i1", "status_url": "https://q/is", "response_url": "https://q/ir"}, 200, None)]
+        _script[:] = [{"ok": True, "data": {"jobId": "i1"}}]
         ih = image_generate("a red logo", model="nano-banana", wait=False)
         assert ih["status"] == "pending" and ih["capability"] == "image" and ih["provider"] == "fal", ih
-        _script[:] = [({"status": "COMPLETED"}, 200, None),
-                      ({"images": [{"url": "https://cdn/i.png"}], "seed": 7}, 200, None)]
+        _script[:] = [{"ok": True, "data": {"status": "COMPLETED",
+                                            "output": {"images": [{"url": "https://cdn/i.png"}], "seed": 7}}}]
         idone = job_status(ih, wait=False)
         assert idone["ok"] and idone["images"][0]["url"] == "https://cdn/i.png" and idone["seed"] == 7, idone
 
@@ -1301,12 +1245,13 @@ if __name__ == "__main__":
         assert not _script, f"wavespeed rejoin should need exactly one request; {len(_script)} unused"
 
         # rejoining a wavespeed handle without ITS key names that key, not whichever one is set
-        _clear(); os.environ["FAL_KEY"] = "k"
+        _clear(); _ds(True)
         stranded = job_status(wh, wait=False)
         assert stranded["error"] == "no_provider_configured", stranded
         assert "WAVESPEED_API_KEY" in stranded["hint"], stranded
     finally:
         supercmo_env._request = _real
+        supercmo_env.deepspace_invoke = _real_invoke
 
     # wait=True with no provider configured still errors cleanly (no network)
     _clear()
@@ -1324,11 +1269,11 @@ if __name__ == "__main__":
     assert _rv["ok"] and _rv["url"].endswith("/google/veo3.1/image-to-video"), _rv
     assert _rv["body"]["last_image"] == "https://x/b.png" and _rv["body"]["duration"] == 8, _rv
     # the flag moves it to the other vendor, ids and param names and all
-    os.environ["FAL_KEY"] = "k"; os.environ[_PROVIDER_OVERRIDE_ENV] = "fal"
+    _ds(True); os.environ[_PROVIDER_OVERRIDE_ENV] = "fal"
     _rf = request_spec_managed("video", "veo-3.1", {"prompt": "x", "start_frame_image": "https://x/a.png",
                                                    "end_frame_image": "https://x/b.png", "duration": 8})
-    assert _rf["provider"] == "fal" and _rf["url"].endswith("/first-last-frame-to-video"), _rf
-    assert _rf["body"]["last_frame_url"] == "https://x/b.png" and _rf["body"]["duration"] == "8s", _rf
+    assert _rf["provider"] == "fal" and _rf["body"]["model_id"].endswith("/first-last-frame-to-video"), _rf
+    assert _rf["body"]["input"]["last_frame_url"] == "https://x/b.png" and _rf["body"]["input"]["duration"] == "8s", _rf
     os.environ.pop(_PROVIDER_OVERRIDE_ENV)
     # a combination no endpoint accepts is reported, not priced
     assert request_spec_managed("video", "grok-imagine-video",
@@ -1345,12 +1290,12 @@ if __name__ == "__main__":
             return {"ok": True, "model": payload.get("model"), name: {"url": "x"}}
         return _fn
 
-    _clear(); os.environ["FAL_KEY"] = "sk"
+    _clear(); _ds(True)
     _save = {(_fal, a): getattr(_fal, a) for a in ("image_generate", "video_generate")}
     for (m, a) in _save:
         setattr(m, a, _capture(a))
     r = generate_managed("image", "nano-banana", {"prompt": "x", "reference_images": []})
-    assert r["ok"] and _seen["image_generate"]["route"]["provider"] == "fal" and _seen["image_generate"]["key"] == "sk", r
+    assert r["ok"] and _seen["image_generate"]["route"]["provider"] == "fal" and _seen["image_generate"]["key"] is None, r
     # video: the resolved route must carry a concrete endpoint id (the base route has none)
     generate_managed("video", "seedance-2.0", {"prompt": "x"})
     assert _seen["video_generate"]["route"]["id"].endswith("text-to-video"), _seen["video_generate"]["route"]
@@ -1359,7 +1304,7 @@ if __name__ == "__main__":
     for (m, a), f in _save.items():
         setattr(m, a, f)
     # analysis dispatches to analyze_generate vs analyze_video_generate by the input key
-    _clear(); os.environ["GEMINI_API_KEY"] = "sk"; _seen.clear()
+    _clear(); _ds(True); _seen.clear()
     _saveg = {a: getattr(_gemini, a) for a in ("analyze_generate", "analyze_video_generate")}
     for a in _saveg:
         setattr(_gemini, a, _capture(a))
@@ -1375,9 +1320,9 @@ if __name__ == "__main__":
     assert generate_managed("image", "nano-banana", {"prompt": "x"})["error"] == "no_provider_configured"
     # can_serve_managed: server-key readiness (the proxy checks this BEFORE charging)
     assert can_serve_managed("image", "nano-banana") is False
-    os.environ["FAL_KEY"] = "sk"
+    _ds(True)
     assert can_serve_managed("image", "nano-banana") is True
-    assert can_serve_managed("audio", "eleven-v3") is False       # no elevenlabs key set
+    assert can_serve_managed("audio", "eleven-v3") is True        # speech runs through DeepSpace too
     _clear()
 
     # ---- server-side reference safety (Step 8): the managed entry must refuse a local/file:// ref
@@ -1385,7 +1330,7 @@ if __name__ == "__main__":
     assert _unsafe_managed_ref({"reference_images": ["data:,x", "https://e/i.png"]}) is None
     for _bad in ("file:///etc/passwd", "/etc/shadow", "~/.ssh/id_rsa", "../s"):
         assert _unsafe_managed_ref({"image": _bad}) == "image", _bad
-    os.environ["FAL_KEY"] = "sk"                                   # provider resolves → reach the ref gate
+    _ds(True)                                   # provider resolves → reach the ref gate
     assert generate_managed("image", "nano-banana",
                             {"prompt": "x", "reference_images": ["file:///etc/passwd"]}
                             )["error"] == "unsafe_reference"       # returns before any provider call

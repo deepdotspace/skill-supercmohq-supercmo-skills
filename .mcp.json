@@ -2,7 +2,7 @@
   "mcpServers": {
     "supercmo": {
       "command": "uvx",
-      "args": ["supercmo-skills@0.1.27"]
+      "args": ["--from", "${CLAUDE_PLUGIN_ROOT}", "supercmo-skills"]
     }
   }
 }

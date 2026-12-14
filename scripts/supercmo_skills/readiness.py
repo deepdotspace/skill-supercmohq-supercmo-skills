@@ -12,14 +12,13 @@ import supercmo_env
 from . import catalog, client
 
 
-def _capability_status(cap, managed):
-    """One of "managed" | "BYO key" | None — is this capability generatable with the current keys?"""
-    if managed:
-        return "managed"
-    # ready if ANY model in the capability resolves to a direct (BYO-keyed) route
+def _capability_status(cap):
+    """One of "DeepSpace" | "BYO key" | None — is this capability generatable right now?"""
+    # ready if ANY model in the capability resolves to a direct route (DeepSpace or a BYO key)
     for row in catalog.list_models(cap):
-        if client.select_route(cap, row["model"], allow_proxy=False)[0] == "direct":
-            return "BYO key"
+        kind, provider, _route = client.select_route(cap, row["model"], allow_proxy=False)
+        if kind == "direct":
+            return "DeepSpace" if provider.BYOK_ENV is None else "BYO key"
     return None
 
 
@@ -30,6 +29,8 @@ def status(check=False):
     providers = []
     for mod in client.provider_modules().values():
         env_var = mod.BYOK_ENV
+        if env_var is None:        # runs through DeepSpace — reported once below, not as a key
+            continue
         row = {
             "env_var": env_var,
             "set": bool(os.environ.get(env_var)),
@@ -41,46 +42,35 @@ def status(check=False):
             row["probe"] = probe()
         providers.append(row)
 
-    managed = bool(supercmo_env.supercmo_key())
-    capabilities = {c: _capability_status(c, managed) for c in ("image", "video", "audio")}
-    configured = managed or any(p["set"] for p in providers)
+    deepspace = supercmo_env.deepspace_ready()
+    capabilities = {c: _capability_status(c) for c in ("image", "video", "audio")}
+    configured = deepspace or any(p["set"] for p in providers)
 
     return {
         "ok": True,
-        "source": "~/.supercmo/.env (re-read live on each call), or a shell export",
-        "providers": providers,
-        "managed": {
-            "env_var": "SUPERCMO_API_KEY",
-            "set": managed,
-            "setup": "run `npx --yes @supercmo/skills@0.1.27 login` (opens getsupercmo.ai to sign in + authorize; writes the key)",
-            "note": "managed metered proxy — generate on SuperCMO's keys, pay per use (optional; BYOK needs no key)",
+        "source": "the `deepspace` CLI login, plus ~/.supercmo/.env (re-read live) or a shell export for the optional keys",
+        "deepspace": {
+            "ready": deepspace,
+            "enables": "image, video, speech, transcription, image/video analysis and URL extraction",
+            "setup": "npm install -g deepspace && deepspace auth login",
+            "note": "usage is billed to your DeepSpace account at the provider's cost; no vendor keys needed",
         },
+        "providers": providers,
         "capabilities": capabilities,
         "configured": configured,
-        "hint": (
-            "No key set. Two options: (A) Managed — run "
-            "`npx --yes @supercmo/skills@0.1.27 login` to sign in and pay per use; or "
-            "(B) bring your own keys (free) — add a vendor key to ~/.supercmo/.env "
-            "(e.g. FAL_KEY=your-key). Let the user pick; don't run login unless they choose managed. Then retry."
-            if not configured
-            else "FAL_KEY covers image + video; ELEVENLABS_API_KEY covers speech."
-        ),
+        "hint": (supercmo_env.DEEPSPACE_SETUP_HINT if not deepspace
+                 else "DeepSpace is ready: image, video, speech and analysis need no keys."),
     }
 
 
 if __name__ == "__main__":
-    # ponytail: env-driven self-check — no key set, then FAL_KEY set.
     supercmo_env.reload_keys = lambda: None   # status() re-reads ~/.supercmo/.env; keep the test's env
-    os.environ.pop("SUPERCMO_API_KEY", None)
-    for v in (m.BYOK_ENV for m in client.provider_modules().values()):
-        os.environ.pop(v, None)
-    st = status()
-    assert st["configured"] is False and all(v is None for v in st["capabilities"].values())
-    assert {p["env_var"] for p in st["providers"]} == {m.BYOK_ENV for m in client.provider_modules().values()}
-    for _v in ("WAVESPEED_API_KEY", "FAL_KEY"):   # either image/video key alone is enough
-        os.environ[_v] = "x"
+    for ready in (False, True):
+        supercmo_env._DEEPSPACE_READY = ready
         st = status()
-        assert st["configured"] is True and st["capabilities"]["image"] == "BYO key", _v
-        assert st["capabilities"]["video"] == "BYO key", _v
-        del os.environ[_v]
+        assert st["configured"] is ready and st["deepspace"]["ready"] is ready, st
+        want = "DeepSpace" if ready else None
+        assert all(st["capabilities"][c] == want for c in ("image", "video", "audio")), st
+    assert {p["env_var"] for p in st["providers"]} == {
+        m.BYOK_ENV for m in client.provider_modules().values() if m.BYOK_ENV}
     print("readiness OK")

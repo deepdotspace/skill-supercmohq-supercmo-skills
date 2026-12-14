@@ -23,7 +23,8 @@ from supercmo_skills import client  # noqa: E402
 
 
 def registry_keys():
-    return {mod.BYOK_ENV for mod in client.provider_modules().values()}
+    # Providers with BYOK_ENV None run through DeepSpace and take no key.
+    return {mod.BYOK_ENV for mod in client.provider_modules().values() if mod.BYOK_ENV}
 
 
 def env_template_keys():

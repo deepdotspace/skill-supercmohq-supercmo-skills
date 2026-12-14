@@ -700,8 +700,8 @@ ANALYSIS_MODELS = {
         "strengths": "reads an image or a short video and answers about it — product category, "
         "materials, on-pack text, distinctive details, whether a shot is product-only or shows a "
         "face, and a clip's subject, actions, camera/motion, and audio",
-        "price": "see https://ai.google.dev/pricing",
-        "routes": [_route("gemini", "gemini-flash-latest", supports={"image", "video", "prompt"})],
+        "price": "metered per token at the provider's cost",
+        "routes": [_route("gemini", "google/gemini-3.8-flash", supports={"image", "video", "prompt"})],
     },
 }
 
@@ -867,15 +867,15 @@ RESEARCH_MODELS = {
     },
 }
 
-# Speech-to-text with word timestamps. One route today (Scribe); a second STT vendor later = one
-# more route here — the tool contract (audio in, {text, words} out) is vendor-agnostic.
+# Speech-to-text with word timestamps. One route today (ElevenLabs Scribe v2, served on fal through
+# DeepSpace); the tool contract (audio in, {text, words} out) is vendor-agnostic.
 TRANSCRIBE_MODELS = {
     "scribe": {
         "display": "Scribe (speech-to-text with word timestamps)",
         "strengths": "accurate transcription with word-level timestamps for captions and "
         "competitor-ad audio analysis; 90+ languages",
         "price": "metered per minute of audio",
-        "routes": [_route("elevenlabs", "scribe_v1", supports={"audio", "language"})],
+        "routes": [_route("elevenlabs", "fal-ai/elevenlabs/speech-to-text/scribe-v2", supports={"audio", "language"})],
     },
 }
 

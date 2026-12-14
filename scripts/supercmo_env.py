@@ -12,8 +12,8 @@ fills vars that are empty or unset (a host's `${VAR:-}` ref injects an empty str
 unset). No-op when the file is absent.
 
 Route resolution — vendor calls pick their path in priority order:
-  BYOK (direct vendor key in env) -> SUPERCMO_API_KEY (the metered proxy at
-  SUPERCMO_API_URL) -> actionable error.
+  DeepSpace (fal, ElevenLabs and Anthropic calls run through the logged-in `deepspace` CLI, see
+  deepspace_invoke) or a BYOK key for the vendors DeepSpace does not carry -> actionable error.
 CLI:
   supercmo_env.py --status    # which keys are present in the environment
   supercmo_env.py --dry-run   # no network calls — prints a notice
@@ -25,8 +25,10 @@ import ipaddress
 import json
 import os
 import random
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -144,11 +146,62 @@ def resolve_vendor_route(*byok_vars):
     key = supercmo_key()
     if key:
         return "proxy", key
-    hint = ("No key set. Two options: (A) Managed — run "
-            "`npx --yes @supercmo/skills@0.1.27 login` to sign in and pay per use; or "
-            f"(B) bring your own {' or '.join(byok_vars)} — add it to ~/.supercmo/.env. "
-            "Ask the user which option they want; don't run login unless they choose managed. Then try again.")
+    hint = (f"No key set. Add {' or '.join(byok_vars)} to ~/.supercmo/.env, then try again.")
     return "none", hint
+
+
+# --- DeepSpace: model and data calls through the user's logged-in `deepspace` CLI ---------------
+# fal media models, ElevenLabs speech and Claude vision run through DeepSpace, billed to the user's
+# DeepSpace account at the provider's cost, so no vendor keys are needed. Setup:
+#   npm install -g deepspace && deepspace auth login
+DEEPSPACE_SETUP_HINT = ("DeepSpace is not set up. Run `npm install -g deepspace` and then "
+                        "`deepspace auth login`, then try again.")
+_DEEPSPACE_READY = None
+
+
+def deepspace_ready():
+    """True when the `deepspace` CLI is installed and logged in (checked once per process)."""
+    global _DEEPSPACE_READY
+    if _DEEPSPACE_READY is None:
+        cli = shutil.which(os.environ.get("DEEPSPACE_CLI", "deepspace"))
+        try:
+            _DEEPSPACE_READY = bool(cli) and subprocess.run(
+                [cli, "auth", "whoami"], capture_output=True, timeout=60).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _DEEPSPACE_READY = False
+    return _DEEPSPACE_READY
+
+
+def _rate_limited(res):
+    text = json.dumps(res).lower()
+    return "429" in text or "rate limit" in text or "too many requests" in text
+
+
+def deepspace_invoke(target, body, timeout=180, retries=6):
+    """`deepspace integrations invoke <target> --json -y` with `body` on stdin. Returns the CLI's
+    JSON envelope ({ok, data, ...} or {ok: False, code, error}). Retries a provider rate limit
+    with backoff; any other failure comes back as-is for the caller to report."""
+    cli = shutil.which(os.environ.get("DEEPSPACE_CLI", "deepspace"))
+    if not cli:
+        return {"ok": False, "error": "deepspace_not_installed", "hint": DEEPSPACE_SETUP_HINT}
+    args = [cli, "integrations", "invoke", target, "--json", "-y", "-f", "-",
+            "--timeout", str(int(timeout * 1000))]
+    for attempt in range(retries + 1):
+        out = ""
+        try:
+            r = subprocess.run(args, input=json.dumps(body), capture_output=True, text=True,
+                               timeout=timeout + 30)
+            out = (r.stdout or "") + (r.stderr or "")
+            res = json.loads(r.stdout)
+        except subprocess.TimeoutExpired:
+            res = {"ok": False, "error": f"deepspace {target} timed out", "transient": True}
+        except (OSError, ValueError):
+            res = {"ok": False, "error": f"deepspace {target} failed", "detail": out[-500:]}
+        if res.get("ok") is not False or not _rate_limited(res) or attempt == retries:
+            return res
+        dbg(f"deepspace {target} rate limited, retry {attempt + 1}/{retries}")
+        time.sleep(min(60, 10 * (attempt + 1)))
+    return res
 
 
 # --- HTTP client: JSON/raw requests with bounded retries -----------------------------------------

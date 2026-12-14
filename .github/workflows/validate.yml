@@ -22,11 +22,7 @@ jobs:
       - name: Package import smoke + self-tests (blocking)
         # Installs the built wheel into a CLEAN venv (the shipped/uvx layout) and asserts the
         # library does NOT mutate sys.path on import — the exact gap that let the sys.path
-        # stdlib-shadowing bug ship — then runs the modules' self-checks. Telemetry is disabled
-        # so CI never phones home (the client self-test exercises the dispatch path, which records).
-        env:
-          SUPERCMO_TELEMETRY: "false"
-          DO_NOT_TRACK: "1"
+        # stdlib-shadowing bug ship — then runs the modules' self-checks.
         run: |
           python -m venv /tmp/smoke
           /tmp/smoke/bin/pip install --quiet .

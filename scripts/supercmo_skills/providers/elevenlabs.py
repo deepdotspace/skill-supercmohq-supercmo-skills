@@ -1,52 +1,39 @@
-"""ElevenLabs direct adapter — audio. BYOK: ELEVENLABS_API_KEY.
+"""ElevenLabs adapter — audio, run through DeepSpace (no ElevenLabs key).
 
-The vendor takes a voice id in the URL path, so `voice` is always an id the caller got from
-list_voices — there is no name lookup and no fallback voice. Returns raw audio bytes → surfaced as
-base64 in the envelope.
+Speech goes through DeepSpace's `elevenlabs/generate-speech`, voices through `elevenlabs/list-voices`,
+and speech-to-text through ElevenLabs Scribe v2 on DeepSpace's fal integration. Usage is billed to
+the user's DeepSpace account at the provider's cost.
+
+The vendor takes a voice id, so `voice` is always an id the caller got from list_voices — there is
+no name lookup and no fallback voice. Returns the audio as base64 in the envelope.
 """
 import base64
-import json
+import io
 import os
-import urllib.parse
-import uuid
+import wave
 
 import supercmo_env
 
-BYOK_ENV = "ELEVENLABS_API_KEY"
-KEY_ENABLES = "speech / voiceover  (the only audio provider)"
-KEY_SIGNUP = "elevenlabs.io"
-_BASE = "https://api.elevenlabs.io/v1"
-_BASE_V2 = "https://api.elevenlabs.io/v2"
+from . import fal as _fal
 
-# The API takes one `output_format` string encoding container + sample rate; the tool asks for a
-# container, so pair each with that container's best published rate.
-_OUTPUT_FORMAT = {"mp3": "mp3_44100_128", "wav": "wav_44100",
+BYOK_ENV = None
+KEY_ENABLES = "speech / voiceover and transcription (through DeepSpace)"
+KEY_SIGNUP = "deep.space (npm install -g deepspace && deepspace auth login)"
+
+# DeepSpace takes one `output_format` string encoding container + sample rate. It has no WAV
+# output, so WAV is 44.1 kHz PCM wrapped in a WAV header here.
+_OUTPUT_FORMAT = {"mp3": "mp3_44100_128", "wav": "pcm_44100",
                   "pcm": "pcm_44100", "opus": "opus_48000_128"}
 _DEFAULT_FORMAT = "mp3"
 _CONTENT_TYPE = {"mp3": "audio/mpeg", "wav": "audio/wav",
                  "pcm": "audio/pcm", "opus": "audio/opus"}
 
-# voice_settings sub-fields: [0,1] floats, except speed (a rate multiplier).
-_VOICE_SETTINGS = ("stability", "similarity_boost", "style", "speed")
+# voice_settings sub-fields DeepSpace accepts ([0,1] floats). It takes no speed control.
+_VOICE_SETTINGS = ("stability", "similarity_boost", "style")
 
 
 def is_available():
-    return bool(os.environ.get(BYOK_ENV))
-
-
-def probe():
-    """Free key-validity check (no paid call): GET /v1/voices. Returns a short status string, or
-    None when no key is set. A scoped key that's valid but lacks voices_read reads as such — saying
-    "invalid" would send the user to regenerate a key that is actually fine."""
-    key = os.environ.get(BYOK_ENV)
-    if not key:
-        return None
-    parsed, status, err = supercmo_env._request("GET", f"{_BASE}/voices", headers={"xi-api-key": key})
-    if parsed is not None:
-        return "reachable"
-    if "voices_read" in (err or ""):
-        return "valid, but missing the voices_read permission (voice discovery will be empty)"
-    return f"unreachable (HTTP {status})"
+    return supercmo_env.deepspace_ready()
 
 
 def _unresolved_voice(payload):
@@ -63,7 +50,8 @@ def _fmt(payload):
 
 
 def _build_body(route, payload):
-    body = {"text": payload["text"], "model_id": route["id"]}
+    body = {"text": payload["text"], "voice_id": payload["voice"], "model_id": route["id"],
+            "output_format": _OUTPUT_FORMAT.get(_fmt(payload), _OUTPUT_FORMAT[_DEFAULT_FORMAT])}
     vs = {k: payload[k] for k in _VOICE_SETTINGS
           if payload.get(k) is not None and k in route["supports"]}
     if vs:
@@ -71,14 +59,11 @@ def _build_body(route, payload):
     return body
 
 
-def _url(payload):
-    fmt = _fmt(payload)
-    return (f"{_BASE}/text-to-speech/{payload['voice']}"
-            f"?output_format={_OUTPUT_FORMAT.get(fmt, _OUTPUT_FORMAT[_DEFAULT_FORMAT])}")
-
-
 def audio_validate(payload):
     """Input errors worth catching before a request goes out; None when the payload is fine."""
+    if payload.get("speed") not in (None, 1, 1.0):
+        return {"ok": False, "error": "speed is not supported for speech through DeepSpace.",
+                "hint": "omit speed; pace the read with punctuation and shorter lines instead."}
     bad = _unresolved_voice(payload)
     if bad:
         return {"ok": False, "error": f"not a voice id: {bad}",
@@ -86,51 +71,39 @@ def audio_validate(payload):
     return None
 
 
-def audio_generate(route, payload, key):
+def _wav(pcm):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def audio_generate(route, payload, key=None):
     err = audio_validate(payload)
     if err:
         return err
     fmt = _fmt(payload)
-    data, ctype, status, err = supercmo_env._request_raw(
-        "POST", _url(payload), body=_build_body(route, payload), headers={"xi-api-key": key})
-    if data is None:
-        return {"ok": False, "error": f"elevenlabs speech failed ({status})", "detail": (err or "")[:500]}
+    res = supercmo_env.deepspace_invoke("elevenlabs/generate-speech", _build_body(route, payload))
+    url = (res.get("data") or {}).get("audioUrl") or ""
+    if not url.startswith("data:"):
+        return {"ok": False, "error": f"elevenlabs speech failed: {res.get('error') or 'no audio returned'}",
+                "hint": res.get("hint")}
+    data = base64.b64decode(url.split(",", 1)[1])
+    if fmt == "wav":
+        data = _wav(data)
     return {"ok": True, "model": payload.get("model"),
             "audio": {"b64": base64.b64encode(data).decode("ascii"),
-                      "content_type": _CONTENT_TYPE.get(fmt) or ctype or "audio/mpeg"}}
+                      "content_type": _CONTENT_TYPE.get(fmt) or "audio/mpeg"}}
 
 
 def audio_request_spec(route, payload):
-    return {"method": "POST", "url": _url(payload),
-            "headers": {"xi-api-key": "***", "Content-Type": "application/json"},
-            "body": _build_body(route, payload)}
+    return {"deepspace": "elevenlabs/generate-speech", "body": _build_body(route, payload)}
 
 
-# --- speech-to-text (Scribe) --------------------------------------------------------------------
-_STT_URL = f"{_BASE}/speech-to-text"
-
-
-def _encode_multipart(fields, file_field=None, file_bytes=None, filename="audio"):
-    """Build a multipart/form-data body (bytes) + its Content-Type header. Stdlib only."""
-    boundary = uuid.uuid4().hex
-    out = []
-    for name, value in fields.items():
-        out.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
-                   f"{value}\r\n".encode("utf-8"))
-    if file_field and file_bytes is not None:
-        # Percent-escape only the three characters that can break out of the header — a quote ends
-        # the field early, a CR/LF ends the whole header. Escaping more (urllib.parse.quote) would
-        # mangle the spaces and non-ASCII that legal filenames carry.
-        safe = str(filename).replace("\r", "%0D").replace("\n", "%0A").replace('"', "%22")
-        out.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; "
-                    f"filename=\"{safe}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-                    ).encode("utf-8"))
-        out.append(file_bytes)
-        out.append(b"\r\n")
-    out.append(f"--{boundary}--\r\n".encode("utf-8"))
-    return b"".join(out), f"multipart/form-data; boundary={boundary}"
-
-
+# --- speech-to-text (Scribe v2 on fal, through DeepSpace) ------------------------------------
 def _stt_words(parsed):
     """STT tokens -> [{word, start, end}] (drop spacing / audio-event tokens)."""
     words = []
@@ -140,19 +113,21 @@ def _stt_words(parsed):
     return words
 
 
-def transcribe_generate(route, payload, key):
+def _stt_input(payload, audio_url):
+    inp = {"audio_url": audio_url, "diarize": False, "tag_audio_events": False}
+    if payload.get("language"):
+        inp["language_code"] = payload["language"]
+    return inp
+
+
+def transcribe_generate(route, payload, key=None):
     """Transcribe audio -> {ok, text, words:[{word,start,end}], duration, language}. Accepts a local
-    file path (uploaded as multipart bytes — the BYOK case) or an http(s) URL (passed as
-    cloud_storage_url — the managed/hosted case). Never raises."""
+    file path (sent as a data: URI) or an http(s) URL. Never raises."""
     audio = payload.get("audio")
     if not audio or not isinstance(audio, str):
         return {"ok": False, "error": "audio is required (a file path or an http(s) URL)."}
-    fields = {"model_id": route["id"], "timestamps_granularity": "word"}
-    if payload.get("language"):
-        fields["language_code"] = payload["language"]
     if audio.startswith(("http://", "https://")):
-        fields["cloud_storage_url"] = audio
-        body, ctype = _encode_multipart(fields)
+        audio_url = audio
     else:
         path = os.path.abspath(os.path.expanduser(audio))
         if not os.path.isfile(path):
@@ -162,15 +137,10 @@ def transcribe_generate(route, payload, key):
                 raw = fh.read()
         except OSError as e:
             return {"ok": False, "error": f"could not read audio: {e}"}
-        body, ctype = _encode_multipart(fields, "file", raw, os.path.basename(path))
-    data, _rct, status, err = supercmo_env._request_raw(
-        "POST", _STT_URL, raw_body=body, content_type=ctype, headers={"xi-api-key": key})
-    if data is None:
-        return {"ok": False, "error": f"transcription failed ({status})", "detail": (err or "")[:500]}
-    try:
-        parsed = json.loads(data.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as e:
-        return {"ok": False, "error": f"could not parse transcription response: {e}"}
+        audio_url = "data:application/octet-stream;base64," + base64.b64encode(raw).decode("ascii")
+    parsed, err = _fal._queue_run(route["id"], _stt_input(payload, audio_url))
+    if err:
+        return {"ok": False, "error": f"transcription failed: {err.get('error')}", "detail": err.get("detail")}
     words = _stt_words(parsed)
     duration = parsed.get("duration") or (words[-1]["end"] if words and words[-1].get("end") else None)
     return {"ok": True, "model": payload.get("model"), "text": parsed.get("text", ""),
@@ -179,19 +149,10 @@ def transcribe_generate(route, payload, key):
 
 def transcribe_request_spec(route, payload):
     audio = payload.get("audio")
-    body = {"model_id": route["id"], "timestamps_granularity": "word"}
-    if isinstance(audio, str) and audio.startswith(("http://", "https://")):
-        body["cloud_storage_url"] = audio
-    else:
-        body["file"] = f"<{os.path.basename(str(audio or 'audio'))}>"
-    return {"method": "POST", "url": _STT_URL,
-            "headers": {"xi-api-key": "***", "Content-Type": "multipart/form-data"}, "body": body}
+    url = audio if isinstance(audio, str) and audio.startswith(("http://", "https://")) \
+        else f"<{os.path.basename(str(audio or 'audio'))} as a data: URI>"
+    return {"deepspace": "fal/run-model", "body": {"model_id": route["id"], "input": _stt_input(payload, url)}}
 
-
-# Vendor keys are permission-scoped: a key minted with only text-to-speech rights returns 401
-# `voices_read` on every voice endpoint. That is a key the user must widen, so the reason has to
-# reach them instead of collapsing into "lookup failed".
-VOICES_SCOPE = "voices_read"
 
 # The label keys ElevenLabs populates on its own curated voices. A voice the user cloned may carry
 # none of them, so a row missing the key being filtered on is kept rather than dropped — otherwise
@@ -201,7 +162,7 @@ _LABEL_KEYS = ("gender", "accent", "age", "use_case", "language", "descriptive")
 
 def _voice_row(v):
     """Flatten one API voice into the shape the tool returns (labels hoisted to the top level)."""
-    labels = v.get("labels") if isinstance(v.get("labels"), dict) else {}
+    labels = v.get("labels") if isinstance(v.get("labels"), dict) else v
     row = {"voice_id": v["voice_id"], "name": v.get("name")}
     for k in _LABEL_KEYS:
         if labels.get(k):
@@ -215,30 +176,21 @@ def _voice_row(v):
     return row
 
 
-def list_voices(key, search=None, limit=8, **filters):
-    """(voices, problem) — the voices saved in this account, newest-relevant first, each with its
-    labels and a `preview_url` to audition. `search` is passed to the vendor; the label filters are
-    applied here because the account endpoint does not accept them.
+def list_voices(key=None, search=None, limit=8, **filters):
+    """(voices, problem) — the voices available through DeepSpace, each with its labels and a
+    `preview_url` to audition. `search` matches the name and description; the label filters are
+    applied here too.
 
     Returns None plus a short, actionable reason when the list cannot be read."""
-    q = {"page_size": 100}
-    if search:
-        q["search"] = search
-    url = f"{_BASE_V2}/voices?" + urllib.parse.urlencode(q)
-    parsed, status, err = supercmo_env._request("GET", url, headers={"xi-api-key": key}, timeout=20)
-    if parsed is None:
-        if VOICES_SCOPE in (err or ""):
-            return None, (f"this key cannot list voices — it lacks the `{VOICES_SCOPE}` permission. "
-                          "Add that permission to the key in the ElevenLabs dashboard, or supply a "
-                          "voice_id directly.")
-        if status in (401, 403):
-            return None, ("the provider rejected this key when listing voices — check it is valid "
-                          "and may read voices.")
-        return None, (f"could not reach the provider to list voices (HTTP {status}) — retry, or "
-                      "supply a voice_id directly.")
+    res = supercmo_env.deepspace_invoke("elevenlabs/list-voices", {}, timeout=60)
+    parsed = res.get("data") if isinstance(res.get("data"), dict) else {}
     if not isinstance(parsed.get("voices"), list):
-        return None, "the provider returned no voice list — supply a voice_id directly."
-
+        return None, (f"could not list voices ({res.get('error') or 'no voice list'}) — retry, or "
+                      "supply a voice_id directly.")
+    if search:
+        q = str(search).lower()
+        parsed = {"voices": [v for v in parsed["voices"] if isinstance(v, dict) and
+                             q in f"{v.get('name', '')} {v.get('description', '')}".lower()]}
     rows = [_voice_row(v) for v in parsed["voices"] if isinstance(v, dict) and v.get("voice_id")]
     for k, want in filters.items():
         if want:
@@ -256,15 +208,10 @@ def list_voices(key, search=None, limit=8, **filters):
 
 
 if __name__ == "__main__":
-    # The filename reaches Content-Disposition from a caller-supplied path, so the characters that
-    # can break out of that header must not survive into it.
-    _body, _ = _encode_multipart({"model_id": "scribe_v1"}, "file", b"AUDIO",
-                                 'a"\r\nContent-Type: text/html\r\n\r\nINJECTED')
-    _txt = _body.decode("utf-8")
-    assert 'filename="a%22%0D%0AContent-Type: text/html%0D%0A%0D%0AINJECTED"' in _txt, _txt
-    assert "\r\nContent-Type: text/html" not in _txt, _txt   # no header line was injected
-    assert _txt.count("Content-Disposition:") == 2, _txt     # exactly the two parts we built
-    # a legal filename passes through untouched — spaces and non-ASCII are not escaped
-    _ok, _ = _encode_multipart({}, "file", b"x", "mon clip (final) é.mp3")
-    assert 'filename="mon clip (final) é.mp3"' in _ok.decode("utf-8")
+    spec = audio_request_spec({"id": "eleven_v3", "supports": {"stability"}},
+                              {"text": "hi", "voice": "V" * 20, "stability": 0.4, "format": "wav"})
+    assert spec["body"] == {"text": "hi", "voice_id": "V" * 20, "model_id": "eleven_v3",
+                            "output_format": "pcm_44100", "voice_settings": {"stability": 0.4}}, spec
+    assert audio_validate({"voice": "V" * 20, "speed": 1.1})["error"].startswith("speed")
+    assert _wav(b"\0\0" * 10)[:4] == b"RIFF"
     print("elevenlabs self-check OK")

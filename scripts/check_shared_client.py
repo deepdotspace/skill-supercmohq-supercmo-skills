@@ -21,9 +21,7 @@ THIRD_PARTY = {"requests", "httpx", "aiohttp", "urllib3", "pycurl"}
 BANNED_FULL = {"urllib.request", "http.client", "socket"} | THIRD_PARTY
 SCAN_DIRS = ["skills", os.path.join("scripts", "supercmo_skills")]
 # Documented exemptions: files that legitimately do non-vendor egress and are NOT brokered.
-# telemetry.py POSTs first-party, anonymous usage events to the public telemetry endpoint — not a
-# vendor API call the managed proxy intercepts — so it is out of scope of the vendor-seam rule.
-EXEMPT = {os.path.join("scripts", "supercmo_skills", "telemetry.py")}
+EXEMPT = set()
 
 
 def _hits(tree):

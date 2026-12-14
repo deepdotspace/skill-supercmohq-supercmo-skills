@@ -40,7 +40,7 @@ test('ensureKeyFile creates ~/.supercmo/.env once with placeholders, never clobb
   assert.equal(r1.created, true, 'created on first run');
   assert.equal(r1.file, path.join(o.home, '.supercmo', '.env'));
   const body = fs.readFileSync(r1.file, 'utf8');
-  assert.ok(body.includes('FAL_KEY=') && body.includes('ELEVENLABS_API_KEY='), 'labeled placeholders');
+  assert.ok(body.includes('WAVESPEED_API_KEY=') && body.includes('SCRAPECREATORS_API_KEY='), 'labeled placeholders');
   assert.ok(!body.includes('SUPERCMO_API_KEY'), 'no managed key in the placeholder');
   // user adds a key → re-run must NOT overwrite it
   fs.writeFileSync(r1.file, 'FAL_KEY=mykey\n');
@@ -191,7 +191,7 @@ test('setKey appends SUPERCMO_API_KEY, preserves other keys, and is idempotent',
   const file = config.setKey('SUPERCMO_API_KEY', 'sk-scmo-abc');
   let body = fs.readFileSync(file, 'utf8');
   assert.ok(body.includes('SUPERCMO_API_KEY=sk-scmo-abc'), 'key written');
-  assert.ok(body.includes('FAL_KEY='), 'placeholder preserved');
+  assert.ok(body.includes('WAVESPEED_API_KEY='), 'placeholder preserved');
   config.setKey('SUPERCMO_API_KEY', 'sk-scmo-xyz');
   body = fs.readFileSync(file, 'utf8');
   assert.equal((body.match(/SUPERCMO_API_KEY=/g) || []).length, 1, 'exactly one line');

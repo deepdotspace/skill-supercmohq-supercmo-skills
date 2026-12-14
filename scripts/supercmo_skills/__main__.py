@@ -8,12 +8,13 @@ import supercmo_env
 import supercmo_skills as core
 
 
-def _route_of(**env):
-    # Every credential the resolver looks at, so a real ~/.supercmo/.env on the machine running
-    # this check can't decide the route instead of the case under test.
-    for k in ("WAVESPEED_API_KEY", "FAL_KEY", "SUPERCMO_API_KEY", "SUPERCMO_MEDIA_PROVIDER"):
+def _route_of(deepspace=False, **env):
+    # Every credential the resolver looks at, so a real ~/.supercmo/.env or DeepSpace login on the
+    # machine running this check can't decide the route instead of the case under test.
+    for k in ("WAVESPEED_API_KEY", "SUPERCMO_API_KEY", "SUPERCMO_MEDIA_PROVIDER"):
         os.environ.pop(k, None)
     os.environ.update(env)
+    supercmo_env._DEEPSPACE_READY = deepspace
     r = core.image_generate("a red bicycle", model="nano-banana-2", dry_run=True)
     return r.get("route") or r.get("error")
 
@@ -22,19 +23,19 @@ def main():
     real_reload_keys = supercmo_env.reload_keys
     supercmo_env.reload_keys = lambda: None
     try:
-        assert _route_of(FAL_KEY="x") == "fal", "BYO fal route should win"
-        assert _route_of(WAVESPEED_API_KEY="x") == "wavespeed", "BYO wavespeed route should win"
-        assert _route_of(WAVESPEED_API_KEY="x", FAL_KEY="y") == "wavespeed", "catalog order first"
-        assert _route_of(SUPERCMO_API_KEY="x") == "proxy", "managed proxy when no BYO route available"
-        assert _route_of(FAL_KEY="x", SUPERCMO_API_KEY="y") == "fal", "BYO-direct > managed"
+        assert _route_of(deepspace=True) == "fal", "DeepSpace fal route should win"
+        assert _route_of(WAVESPEED_API_KEY="x") == "wavespeed", "BYO wavespeed route without DeepSpace"
+        assert _route_of(deepspace=True, WAVESPEED_API_KEY="y") == "fal", "DeepSpace leads by default"
+        assert _route_of(deepspace=True, WAVESPEED_API_KEY="y", SUPERCMO_MEDIA_PROVIDER="wavespeed") \
+            == "wavespeed", "a pinned lane goes first"
+        assert _route_of(SUPERCMO_API_KEY="x") == "proxy", "managed proxy when no direct route available"
+        assert _route_of(deepspace=True, SUPERCMO_API_KEY="y") == "fal", "direct > managed"
         assert _route_of() == "no_provider_configured", "neither set -> actionable error"
         bad = core.image_generate("x", model="does-not-exist", dry_run=True)
         assert bad.get("error", "").startswith("unknown image model"), bad
-        for key in (
-            "WAVESPEED_API_KEY", "FAL_KEY", "GEMINI_API_KEY", "ELEVENLABS_API_KEY",
-            "FIRECRAWL_API_KEY", "SUPERCMO_API_KEY",
-        ):
+        for key in ("WAVESPEED_API_KEY", "SUPERCMO_API_KEY", "SUPERCMO_MEDIA_PROVIDER"):
             os.environ.pop(key, None)
+        supercmo_env._DEEPSPACE_READY = False
         os.environ["SUPERCMO_API_KEY"] = "managed"
         seen = []
         real_proxy_request = supercmo_env.proxy_request
