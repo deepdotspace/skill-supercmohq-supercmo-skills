@@ -12,7 +12,7 @@ fills vars that are empty or unset (a host's `${VAR:-}` ref injects an empty str
 unset). No-op when the file is absent.
 
 Route resolution — vendor calls pick their path in priority order:
-  DeepSpace (fal, ElevenLabs and Anthropic calls run through the logged-in `deepspace` CLI, see
+  DeepSpace (fal, ElevenLabs and Firecrawl calls run through the logged-in `deepspace` CLI, see
   deepspace_invoke) or a BYOK key for the vendors DeepSpace does not carry -> actionable error.
 CLI:
   supercmo_env.py --status    # which keys are present in the environment
@@ -35,15 +35,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_API_URL = "https://api.getsupercmo.ai"
-PROXY_BASE = "/api/v1/supercmo/proxy"
-ME_PATH = "/api/v1/supercmo/me"
-# Media capabilities this client asks the proxy to serve on the async job lane (returns a job_id to
-# poll at GET {PROXY_BASE}/jobs/{id}). Advertised so an older client that omits the header keeps the
-# synchronous lane — the proxy never hands a job_id to a client that can't poll it. Only `image` is
-# gated here: managed audio is synchronous (mirrors BYOK ElevenLabs), and video runs async via the
-# server's own SUPERCMO_ASYNC_VIDEO flag (unconditional, so it needs no client opt-in).
-ASYNC_POLL_CAPABILITIES = "image"
 RETRIES = 3
 BACKOFF = [1, 2, 4]
 
@@ -125,33 +116,8 @@ except Exception:   # running from a checkout, not an installed wheel
     _API_USER_AGENT = "supercmo-skills/dev (+https://getsupercmo.ai)"
 
 
-# --- routing: BYOK direct vs the managed metered proxy -------------------------------------------
-def api_url():
-    return (os.environ.get("SUPERCMO_API_URL") or DEFAULT_API_URL).rstrip("/")
-
-
-def supercmo_key():
-    reload_keys()
-    return os.environ.get("SUPERCMO_API_KEY")
-
-
-def resolve_vendor_route(*byok_vars):
-    """('direct', None) when any BYOK var is set; ('proxy', key) when the
-    SuperCMO key is available; ('none', hint) otherwise. Re-reads ~/.supercmo/.env first, so a key
-    added after the server started resolves live on this call — no host restart."""
-    reload_keys()
-    for var in byok_vars:
-        if os.environ.get(var):
-            return "direct", None
-    key = supercmo_key()
-    if key:
-        return "proxy", key
-    hint = (f"No key set. Add {' or '.join(byok_vars)} to ~/.supercmo/.env, then try again.")
-    return "none", hint
-
-
 # --- DeepSpace: model and data calls through the user's logged-in `deepspace` CLI ---------------
-# fal media models, ElevenLabs speech and Claude vision run through DeepSpace, billed to the user's
+# fal media models (incl. Gemini vision via OpenRouter), ElevenLabs speech and Firecrawl run through DeepSpace, billed to the user's
 # DeepSpace account at the provider's cost, so no vendor keys are needed. Setup:
 #   npm install -g deepspace && deepspace auth login
 DEEPSPACE_SETUP_HINT = ("DeepSpace is not set up. Run `npm install -g deepspace` and then "
@@ -173,14 +139,16 @@ def deepspace_ready():
 
 
 def _rate_limited(res):
-    text = json.dumps(res).lower()
+    """True only when the platform clearly refused the call (a 429 / rate limit), so nothing ran."""
+    text = f"{res.get('code')} {res.get('error')}".lower()
     return "429" in text or "rate limit" in text or "too many requests" in text
 
 
 def deepspace_invoke(target, body, timeout=180, retries=6):
     """`deepspace integrations invoke <target> --json -y` with `body` on stdin. Returns the CLI's
-    JSON envelope ({ok, data, ...} or {ok: False, code, error}). Retries a provider rate limit
-    with backoff; any other failure comes back as-is for the caller to report."""
+    JSON envelope ({ok, data, ...} or {ok: False, code, error}). Retries only a clear refusal (a
+    provider rate limit), with backoff. A timeout or network failure is never retried: a paid job
+    may already be running, so it comes back as-is for the caller to report."""
     cli = shutil.which(os.environ.get("DEEPSPACE_CLI", "deepspace"))
     if not cli:
         return {"ok": False, "error": "deepspace_not_installed", "hint": DEEPSPACE_SETUP_HINT}
@@ -226,8 +194,7 @@ def _retry_delay(attempt, err):
 
 def retryable_status(code):
     """Whether an HTTP status is worth another identical attempt. No code at all means the network
-    failed; a 5xx is the server OR an intermediary wobbling (Cloudflare fronts both the managed
-    proxy and fal, and emits 52x on transient origin trouble — those must stay retryable, and this
+    failed; a 5xx is the server OR an intermediary wobbling (Cloudflare fronts fal and emits 52x on transient origin trouble — those must stay retryable, and this
     predicate doubles as the poll classifier that keeps live paid jobs alive); 408 and 429
     explicitly say try again. 501/505 are permanent, and every other 4xx is the request itself
     being wrong, so resending those unchanged can only fail the same way."""
@@ -441,124 +408,9 @@ def safe_fetch_bytes(url, timeout=60, max_bytes=_SSRF_MAX_BYTES, _redirects=3):
         conn.close()
 
 
-# --- managed metered-proxy client ----------------------------------------------------------------
-def proxy_request(capability, body, method="POST", call_id=None, timeout=120):
-    """Call the metered proxy. Returns the parsed response dict, or a
-    structured {'ok': False, ...} error the caller can print and exit on.
-    402 -> insufficient_credits (the agent should relay a top-up prompt).
-    timeout bounds the call — managed video/tts block server-side on the vendor queue (~minutes)."""
-    key = supercmo_key()
-    if not key:
-        return {"ok": False, "error": "SUPERCMO_API_KEY missing — cannot use the metered proxy."}
-    headers = {"Authorization": f"Bearer {key}", "X-Supercmo-Async": ASYNC_POLL_CAPABILITIES}
-    if method != "GET":
-        body = dict(body or {})
-        call_id = call_id or body.get("call_id")
-        if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 120:
-            return {
-                "ok": False,
-                "error": "managed_request_setup_error",
-                "detail": "the managed client did not assign this request an operation ID",
-                "fix": "upgrade or reinstall SuperCMO, then retry",
-            }
-        body["call_id"] = call_id
-    url = f"{api_url()}{PROXY_BASE}/{capability.lstrip('/')}"
-    parsed, status, err = _request(method, url, body=body if method != "GET" else None,
-                                   headers=headers, timeout=timeout)
-    if parsed is not None:
-        return parsed
-    if status == 402:
-        return {"ok": False, "error": "insufficient_credits",
-                "action": "top_up", "detail": err,
-                "topup": "https://getsupercmo.ai/settings?tab=billing"}
-    if status == 409:
-        return {"ok": False, "error": "duplicate_call_id", "detail": err,
-                "fix": "the prior managed request already used this call ID; do not retry it."}
-    if status == 429:
-        return {"ok": False, "error": "rate_limited", "detail": err,
-                "fix": "the service is rate-limiting; wait for the cooldown before retrying."}
-    if status in (401, 403):
-        return {"ok": False, "error": "supercmo_key_rejected",
-                "detail": err, "fix": "re-issue the key in Settings -> API Keys"}
-    return {"ok": False, "error": f"proxy {capability} failed ({status}): {err}"}
-
-
-def proxy_submit(capability, body, call_id=None, timeout=120):
-    """Submit a generation to the metered proxy. The proxy may answer **synchronously** (a final
-    {ok, ...media...}) or **asynchronously** ({ok, job_id}) for a long-running job — the client
-    handles both (a job_id becomes a pending handle it later polls with proxy_job_status). Returns
-    the parsed response dict, or a structured {ok: False, ...} error.
-
-    The client assigns ``call_id`` once per operation and the transport automatically reuses it
-    across network retries, so one intended operation is charged at most once."""
-    return proxy_request(capability, body, call_id=call_id, timeout=timeout)
-
-
-def proxy_job_status(job_id, timeout=60):
-    """Poll an async proxy job at GET {PROXY_BASE}/jobs/<job_id>, normalizing the proxy's
-    {status, result} envelope to the client's shape — symmetric with the direct providers' *_status:
-    pending → {ok: True, done: False, state}; completed → {ok: True, done: True, <images|video|audio>,
-    seed?, duration?}; failed → {ok: False, error}. A network/timeout poll hiccup → {ok: False,
-    transient: True} so a slow poll never turns a live job into a failure the caller would resubmit."""
-    if not job_id:
-        return {"ok": False, "error": "proxy job_id missing on the handle."}
-    jid = str(job_id)
-    # A bare "." / ".." segment escapes the /jobs path even after quoting (quote leaves dots as-is);
-    # reject those. An ordinary id keeps its "/" percent-encoded into a single segment (safe="").
-    if any(seg in (".", "..") for seg in jid.split("/")):
-        return {"ok": False, "error": "invalid proxy job_id."}
-    key = supercmo_key()
-    if not key:
-        return {"ok": False, "error": "SUPERCMO_API_KEY missing — cannot poll the proxy job."}
-    url = f"{api_url()}{PROXY_BASE}/jobs/{urllib.parse.quote(jid, safe='')}"
-    # retries=1: the caller (_wait_for_job) owns the poll loop, so one unanswered GET must not stack
-    # up 3×timeout of dead wait before it can sleep and re-poll.
-    parsed, status, err = _request("GET", url, headers={"Authorization": f"Bearer {key}"},
-                                   timeout=timeout, retries=1)
-    if parsed is None:
-        # A retryable status (network/timeout/5xx/429) is a transient poll hiccup — keep polling; a
-        # terminal status (404 gone, 401/403 rejected) really failed.
-        return {"ok": False, "transient": retryable_status(status),
-                "error": f"proxy job status failed ({status})", "detail": err}
-    state = parsed.get("status")
-    if state in ("IN_QUEUE", "IN_PROGRESS", "PENDING", "pending", "queued", "running"):
-        return {"ok": True, "done": False, "state": state}
-    if state in ("completed", "COMPLETED", "succeeded", "SUCCEEDED"):
-        result = parsed.get("result")
-        if not isinstance(result, dict):
-            return {"ok": False, "error": "proxy job completed without a result",
-                    "detail": json.dumps(parsed)[:500]}
-        # Forward every media key _finalize reads, so a proxy handle finishes exactly like a
-        # direct-provider one (image = images/seed, video = video/duration, audio = audio) — plus the
-        # managed per-call cost echo (`charge`) the sync lane already returns.
-        out = {"ok": True, "done": True}
-        for k in ("images", "video", "audio", "seed", "duration", "charge"):
-            if result.get(k) is not None:
-                out[k] = result[k]
-        if not any(k in out for k in ("images", "video", "audio")):
-            # a completed job with no media is a failure, same as the direct providers' *_status
-            return {"ok": False, "error": "proxy job completed with no media",
-                    "detail": json.dumps(parsed)[:500]}
-        return out
-    # failed / unknown terminal state
-    return {"ok": False, "error": parsed.get("error") or f"proxy job state: {state}",
-            "detail": json.dumps(parsed)[:500]}
-
-
-def proxy_spec(capability, body):
-    """Dry-run shape for proxy-routed calls."""
-    return {
-        "method": "POST",
-        "url": f"{api_url()}{PROXY_BASE}/{capability.lstrip('/')}",
-        "headers": {"Authorization": "Bearer SUPERCMO_API_KEY", "Content-Type": "application/json"},
-        "body": body,
-    }
-
-
 # --- selftest + CLI -------------------------------------------------------------------------------
 def _selftest():
-    """Assert the SSRF IP classifier, key-file loading and the managed-proxy error/idempotency contract."""
-    global _request
+    """Assert the SSRF IP classifier, key-file loading and the HTTP retry contract."""
     # SSRF classifier: an embedded-IPv4 private/metadata address must NOT read as public (mapped + 6to4).
     assert _ip_is_public("8.8.8.8") is True
     assert _ip_is_public("127.0.0.1") is False
@@ -608,31 +460,7 @@ def _selftest():
     assert _retry_delay(0, type("_RA", (), {"headers": {"Retry-After": "45"}})()) == 45.0
     assert 1.0 <= _retry_delay(1, type("_RA", (), {"headers": {"Retry-After": "999"}})()) <= 3.0  # absurd hint -> backoff
 
-    real_request = _request
-    os.environ["SUPERCMO_API_KEY"] = "managed"
-    observed = {}
-
-    def stub_request(method, url, body=None, headers=None, timeout=120, retries=None):
-        observed.update(method=method, url=url, body=body, headers=headers, timeout=timeout)
-        return {"ok": True}, 200, None
-
-    try:
-        _request = stub_request
-        missing = proxy_request("image", {"prompt": "x"})
-        assert missing["error"] == "managed_request_setup_error"
-        assert proxy_request("image", {"prompt": "x"}, call_id="stable-operation") == {"ok": True}
-        generated_call_id = observed["body"]["call_id"]
-        assert generated_call_id == "stable-operation"
-        _request = lambda *args, **kwargs: (None, 402, "balance low")
-        payment = proxy_request("image", {}, call_id="payment-test")
-        assert payment["action"] == "top_up" and payment["topup"].startswith("https://")
-        _request = lambda *args, **kwargs: (None, 409, "already used")
-        duplicate = proxy_request("image", {}, call_id="duplicate-test")
-        assert duplicate["error"] == "duplicate_call_id" and "do not retry" in duplicate["fix"]
-    finally:
-        _request = real_request
-        os.environ.pop("SUPERCMO_API_KEY", None)
-
+    generated_call_id = "stable-operation"
     real_urlopen, real_sleep = urllib.request.urlopen, time.sleep
     bodies = []
 
@@ -659,7 +487,7 @@ def _selftest():
         urllib.request.urlopen = retry_once
         time.sleep = lambda _seconds: None
         parsed, status, err = _request(
-            "POST", "https://example.test/proxy", {"call_id": generated_call_id}, retries=2
+            "POST", "https://example.test/api", {"call_id": generated_call_id}, retries=2
         )
         assert parsed == {"ok": True} and status == 200 and err is None
         assert len(bodies) == 2 and bodies[0] == bodies[1]
@@ -674,62 +502,12 @@ def _selftest():
 
         urllib.request.urlopen = conflict
         _parsed, status, _err = _request(
-            "POST", "https://example.test/proxy", {"call_id": generated_call_id}, retries=3
+            "POST", "https://example.test/api", {"call_id": generated_call_id}, retries=3
         )
         assert status == 409 and len(attempts) == 1
     finally:
         urllib.request.urlopen, time.sleep = real_urlopen, real_sleep
 
-    # proxy_job_status normalization — a proxy handle must finish exactly like a direct-provider one
-    # (image = images/seed, video = video/duration), pending stays pending, failed surfaces the error,
-    # and a transient poll hiccup keeps the job alive instead of failing it.
-    saved_request = _request
-    os.environ["SUPERCMO_API_KEY"] = "managed"
-    try:
-        _request = lambda *a, **k: ({"status": "running"}, 200, None)
-        assert proxy_job_status("j") == {"ok": True, "done": False, "state": "running"}
-        _request = lambda *a, **k: ({"status": "completed",
-                                     "result": {"ok": True, "images": [{"url": "u"}], "seed": 7,
-                                                "charge": {"credits": 2, "balance": 8}}}, 200, None)
-        assert proxy_job_status("j") == {"ok": True, "done": True, "images": [{"url": "u"}], "seed": 7,
-                                         "charge": {"credits": 2, "balance": 8}}
-        _request = lambda *a, **k: ({"status": "completed",
-                                     "result": {"ok": True, "video": {"url": "v"}, "duration": 5}}, 200, None)
-        assert proxy_job_status("j") == {"ok": True, "done": True, "video": {"url": "v"}, "duration": 5}
-        _request = lambda *a, **k: ({"status": "failed", "error": "vendor boom"}, 200, None)
-        failed = proxy_job_status("j")
-        assert failed["ok"] is False and failed["error"] == "vendor boom", failed
-        _request = lambda *a, **k: (None, 503, "upstream")          # retryable → transient, keep polling
-        transient = proxy_job_status("j")
-        assert transient["ok"] is False and transient["transient"] is True, transient
-        _request = lambda *a, **k: (None, 404, "gone")              # terminal → not transient
-        terminal = proxy_job_status("j")
-        assert terminal["ok"] is False and terminal["transient"] is False, terminal
-        _request = lambda *a, **k: ({"status": "completed", "result": {"ok": True}}, 200, None)  # no media
-        empty = proxy_job_status("j")
-        assert empty["ok"] is False and "no media" in empty["error"], empty
-
-        # job_id path safety: an ordinary id keeps "/" percent-encoded (one segment); a bare "."/".."
-        # segment is rejected before any request is made.
-        seen = {}
-
-        def _capture_url(method, url, **kwargs):
-            seen["url"] = url
-            return ({"status": "running"}, 200, None)
-
-        _request = _capture_url
-        assert proxy_job_status("a/b")["ok"] is True and seen["url"].endswith("/jobs/a%2Fb"), seen
-
-        def _forbidden(*a, **k):
-            raise AssertionError("must not request an invalid job_id")
-
-        _request = _forbidden
-        for _bad in ("..", ".", "../x", "a/../b"):
-            _r = proxy_job_status(_bad)
-            assert _r["ok"] is False and "invalid" in _r["error"], (_bad, _r)
-    finally:
-        _request = saved_request
-        os.environ.pop("SUPERCMO_API_KEY", None)
     print("supercmo_env selftest: OK")
 
 
@@ -742,12 +520,11 @@ def main():
         print(json.dumps({"_dry_run": True, "method": None, "url": None, "headers": None, "body": None,
                           "note": "supercmo_env is a local env loader/router — no API calls on its own"}, indent=2))
         return
-    interesting = ["SUPERCMO_API_KEY", "SUPERCMO_API_URL", "FAL_KEY", "ELEVENLABS_API_KEY",
-                   "GEMINI_API_KEY", "FIRECRAWL_API_KEY"]
+    interesting = ["WAVESPEED_API_KEY", "SCRAPECREATORS_API_KEY"]
     print(json.dumps({
         "ok": True,
         "source": "process environment — loaded from ~/.supercmo/.env, or a host MCP config env block / shell export",
-        "api_url": api_url(),
+        "deepspace_ready": deepspace_ready(),
         "keys_present": {k: bool(os.environ.get(k)) for k in interesting},
     }, indent=2))
 

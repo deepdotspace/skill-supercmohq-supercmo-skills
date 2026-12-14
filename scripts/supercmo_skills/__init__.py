@@ -1,9 +1,9 @@
-"""supercmo_skills — the media client the MCP server and the hosted proxy import.
+"""supercmo_skills — the media client the MCP server imports.
 Stdlib-only so it vendors into the Claude plugin with no install step, and publishes
 as a PyPI package.
 
-Provider-blind to the agent: callers pass a model string; routing (BYOK-direct > managed
-proxy) and vendor translation live here, never in the tool/skill layer.
+Provider-blind to the agent: callers pass a model string; routing (DeepSpace, or an
+optional BYO key) and vendor translation live here, never in the tool/skill layer.
 """
 # `supercmo_env` is a top-level module of this distribution (the wheel force-includes it; a dev
 # tree puts it on the path via PYTHONPATH=scripts). Package code imports it as a normal top-level

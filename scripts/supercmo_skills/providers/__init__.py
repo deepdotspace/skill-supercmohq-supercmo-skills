@@ -1,1 +1,2 @@
-"""Per-vendor BYO-direct adapters. The SAME code the hosted proxy runs server-side."""
+"""Per-vendor adapters: fal, ElevenLabs, Gemini and Firecrawl run through DeepSpace; WaveSpeed and
+ScrapeCreators take an optional BYO key."""

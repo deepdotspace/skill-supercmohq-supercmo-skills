@@ -16,7 +16,7 @@ SETUP_STATUS = {
         "(image / video / audio) are ready — the setup doctor. Call this FIRST when a user is "
         "setting up SuperCMO, asks which keys they need, or a generation failed with "
         "'no_provider_configured'. Returns each vendor key (set/missing, what it enables, where to "
-        "get it), managed-key state, and per-capability readiness. Set check=true for a FREE "
+        "get it), DeepSpace login state, and per-capability readiness. Set check=true for a FREE "
         "key-validity probe where one exists (never a paid generation). Reports only key NAMES and "
         "set/missing — never key values."
     ),

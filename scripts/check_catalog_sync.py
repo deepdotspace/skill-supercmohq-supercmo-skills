@@ -8,8 +8,7 @@ distribution channel (exactly how WAVESPEED_API_KEY was absent from server.json 
   - server.json         environmentVariables     — the MCP-registry listing metadata
   - mcpb/manifest.json  server.mcp_config.env    — the Claude Desktop / Smithery bundle bindings
 
-SUPERCMO_API_KEY (managed lane) is not a BYOK provider and is intentionally absent from all three,
-so it's excluded. Run in CI (validate.yml). Blocking.
+Providers that run through DeepSpace take no key and are excluded. Run in CI (validate.yml). Blocking.
 """
 import json
 import os

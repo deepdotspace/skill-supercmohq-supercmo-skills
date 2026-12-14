@@ -1,6 +1,6 @@
 """Transcription tool — thin MCP binding over supercmo_skills.
 
-Speech-to-text with word-level timestamps. Routing (BYOK-direct vs managed proxy) and the vendor
+Speech-to-text with word-level timestamps. Routing (DeepSpace or a BYO key) and the vendor
 call live in supercmo_skills; the schema lives once in tool_specs.
 """
 

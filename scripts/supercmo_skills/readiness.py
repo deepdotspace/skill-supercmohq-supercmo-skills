@@ -16,7 +16,7 @@ def _capability_status(cap):
     """One of "DeepSpace" | "BYO key" | None — is this capability generatable right now?"""
     # ready if ANY model in the capability resolves to a direct route (DeepSpace or a BYO key)
     for row in catalog.list_models(cap):
-        kind, provider, _route = client.select_route(cap, row["model"], allow_proxy=False)
+        kind, provider, _route = client.select_route(cap, row["model"])
         if kind == "direct":
             return "DeepSpace" if provider.BYOK_ENV is None else "BYO key"
     return None

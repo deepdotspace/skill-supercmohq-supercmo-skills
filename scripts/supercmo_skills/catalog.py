@@ -2,7 +2,7 @@
 
 Each entry is a provider-blind **alias** the agent passes (`nano-banana-2`, `gpt-image-2`)
 mapped to an **ordered list of provider routes**. The resolver picks the first available
-route (BYO key present); else the managed proxy.
+route (DeepSpace logged in, or a BYO key present); else the DeepSpace setup hint.
 
 Every image/video alias carries two routes, `wavespeed` then `fal` — both aggregators hosting the
 Gemini/xAI/OpenAI/BFL/ByteDance/Kuaishou/Alibaba models. The first one whose key is set serves the
@@ -970,8 +970,7 @@ def routes_of(capability, model):
 
 def serving_route(capability, model):
     """The route that would actually serve this alias for THIS caller, so discovery quotes the lane
-    they're on. Falls back to the first route when nothing resolves — on the managed lane that is
-    also the vendor the server generates on, so the quote stays honest. The client import is
+    they're on. Falls back to the first route when nothing resolves. The client import is
     deferred: client imports us at module load, so a top-level one would cycle."""
     routes = routes_of(capability, model)
     if not routes:

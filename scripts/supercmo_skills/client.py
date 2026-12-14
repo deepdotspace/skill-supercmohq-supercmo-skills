@@ -5,9 +5,9 @@ tools + the OSS override plugin), which call straight through here. Function nam
 names on purpose — one vocabulary: image_generate · video_generate · audio_generate.
 
 Routing is the LiteLLM-Router pattern: the agent passes a provider-blind model alias; the catalog
-maps it to an ordered route list; `_select_route` picks the first available BYO vendor route (that
-list leads with wavespeed and falls back to fal for image/video), else the managed proxy. The agent
-is model-aware, provider-blind.
+maps it to an ordered route list; `_select_route` picks the first available route (the fal lane,
+which runs through DeepSpace, leads; an optional WaveSpeed key can be pinned instead), else it
+returns the DeepSpace setup hint. The agent is model-aware, provider-blind.
 """
 import base64
 import os
@@ -39,9 +39,6 @@ def provider_modules():
     """The name→module provider registry — the single source of which vendors exist and which
     env-var (BYOK_ENV) each reads. Consumed by readiness/doctor/setup_status + the catalog-sync gate."""
     return dict(_PROVIDERS)
-
-# Managed video/audio block server-side on the vendor queue (~minutes); give the proxy HTTP call room.
-_MANAGED_LONG_TIMEOUT = 360
 
 # Persisting the finished media to disk is best-effort and runs INSIDE the same blocking tool call
 # as the (already-long) generation. Keep its download budget tight so a slow CDN can't push a
@@ -77,20 +74,13 @@ def _preferred_first(routes):
     return sorted(routes, key=lambda r: r["provider"] != want)
 
 
-def select_route(capability, model, allow_proxy=True):
-    """First available direct vendor route (catalog order, or the `SUPERCMO_MEDIA_PROVIDER` lane
-    first) > managed proxy > none.
-    Returns ("direct", provider_module, route) | ("proxy", None, None) | ("none", None, None).
-
-    allow_proxy=False resolves only direct vendor routes — the SuperCMO proxy reuses this server-side
-    to pick a server-keyed vendor and must NOT fall back to the managed proxy (that would make it
-    call itself)."""
+def select_route(capability, model):
+    """First available route (the `SUPERCMO_MEDIA_PROVIDER` lane first, fal by default) > none.
+    Returns ("direct", provider_module, route) | ("none", None, None)."""
     for route in _preferred_first(catalog.routes_of(capability, model)):
         provider = _PROVIDERS.get(route["provider"])
         if provider and provider.is_available():
             return ("direct", provider, route)
-    if allow_proxy and supercmo_env.supercmo_key():
-        return ("proxy", None, None)
     return ("none", None, None)
 
 
@@ -98,8 +88,8 @@ def max_parallel(capability, model):
     """How many of this alias's generations may run at once. Providers differ by an order of
     magnitude here — WaveSpeed's default (Bronze) account allows 3 concurrent tasks where fal
     allows far more — so a batch fans out to the SERVING provider's ceiling instead of a fixed
-    number that would 429 half a batch on a fresh key. 8 when nothing resolves (proxy/no key)."""
-    _kind, provider, _route = select_route(capability, model, allow_proxy=False)
+    number that would 429 half a batch on a fresh key. 8 when nothing resolves."""
+    _kind, provider, _route = select_route(capability, model)
     return getattr(provider, "MAX_PARALLEL", 8) if provider else 8
 
 
@@ -188,27 +178,16 @@ def _encode_refs(refs):
         return None, {"ok": False, "error": f"reference not readable: {name}"}
 
 
-def _dispatch(capability, model, inp, kind, provider, route, dry_run, spec_attr, gen_attr,
-              proxy_timeout=120, call_id=None):
-    """Shared direct/proxy dispatch for every capability.
-    proxy_timeout bounds the managed HTTP call (video blocks server-side on the vendor queue)."""
+def _dispatch(capability, model, inp, kind, provider, route, dry_run, spec_attr, gen_attr):
+    """Shared dispatch for every capability."""
     if kind == "direct" and dry_run:
         payload = {"model": model, **inp}
         return {"ok": True, "_dry_run": True, "route": route["provider"], "model": model,
                 "request": getattr(provider, spec_attr)(route, payload)}
-    if kind == "proxy" and dry_run:
-        body = {"model": model, "input": inp}
-        return {"ok": True, "_dry_run": True, "route": "proxy", "model": model,
-                "request": supercmo_env.proxy_spec(capability, body)}
 
     if kind == "direct":
         payload = {"model": model, **inp}
         return getattr(provider, gen_attr)(route, payload, _key(provider))
-    if kind == "proxy":
-        body = {"model": model, "input": inp}
-        return supercmo_env.proxy_request(
-            capability, body, call_id=call_id or uuid.uuid4().hex, timeout=proxy_timeout
-        )
     return {"ok": False, "error": "no_provider_configured", "hint": _setup_hint(capability, model)}
 
 
@@ -306,33 +285,26 @@ def _persist_media(result, output_dir, capability):
 # ------------------------------------------------------------ long-running jobs (submit / wait / rejoin)
 # A job handle is plain JSON returned to the agent and passed back to job_status() to rejoin the SAME
 # job. It carries everything a later, stateless call needs: the vendor's own status/response URLs
-# (fal — absolute + stateless) or a proxy job_id, plus the capability/model/output_dir needed to
+# (fal — the DeepSpace job id; wavespeed — its result URL), plus the capability/model/output_dir needed to
 # assemble and persist the final result. No server-side state is kept, so a handle survives a
 # tool-call boundary (and even a server restart). The poll loop + finalize live here once; every
 # capability (video, future queued audio modes) reuses them — dispatch is on the handle.
 
-def _submit(capability, model, inp, kind, provider, route, call_id=None):
-    """Submit a queued job (no wait). Direct → provider.<cap>_submit; proxy → proxy_submit (which may
-    answer synchronously). Returns the raw submit/response dict (see _submit_or_run for handling)."""
+def _submit(capability, model, inp, kind, provider, route):
+    """Submit a queued job (no wait) via provider.<cap>_submit. Returns the raw submit dict (see
+    _submit_or_run for handling)."""
     if kind == "direct":
         payload = {"model": model, **inp}
         return getattr(provider, f"{capability}_submit")(route, payload, _key(provider))
-    if kind == "proxy":
-        return supercmo_env.proxy_submit(capability, {"model": model, "input": inp},
-                                         call_id=call_id or uuid.uuid4().hex,
-                                         timeout=_MANAGED_LONG_TIMEOUT)
     return {"ok": False, "error": "no_provider_configured", "hint": _setup_hint(capability, model)}
 
 
 def _make_handle(capability, model, kind, sub, output_dir, adjusted=None, provider_name=None):
     """Build the stateless pending handle from a successful submit."""
     h = {"status": "pending", "capability": capability, "model": model, "output_dir": output_dir}
-    if kind == "proxy":
-        h["provider"], h["job_id"] = "proxy", sub.get("job_id")
-    else:                                    # queued direct vendor (wavespeed / fal)
-        h["provider"] = provider_name        # the handle names its OWN vendor, so a later rejoin
-        h["request_id"] = sub.get("request_id")   # polls the one that actually holds the job
-        h["status_url"], h["response_url"] = sub.get("status_url"), sub.get("response_url")
+    h["provider"] = provider_name            # the handle names its OWN vendor, so a later rejoin
+    h["request_id"] = sub.get("request_id")  # polls the one that actually holds the job
+    h["status_url"], h["response_url"] = sub.get("status_url"), sub.get("response_url")
     if adjusted:
         h["duration_adjusted"] = adjusted
     return h
@@ -343,13 +315,11 @@ def _poll_once(handle):
     {ok: True, done: True, <video|audio>, ...}; else {ok: False, ...}. Reads the key from env each
     call (stateless)."""
     cap = handle.get("capability")
-    if handle.get("provider") == "proxy":
-        return supercmo_env.proxy_job_status(handle.get("job_id"))
     provider = _PROVIDERS.get(handle.get("provider"))
     if provider is None:
         return {"ok": False, "error": "invalid job handle",
                 "hint": f"unknown provider {handle.get('provider')!r} on this job handle."}
-    supercmo_env.reload_keys()               # late-bind the vendor key, as the managed rejoin path does
+    supercmo_env.reload_keys()               # late-bind the vendor key
     if not provider.is_available():          # the job belongs to whichever route submitted it, so
         return {"ok": False, "error": "no_provider_configured",     # only THAT route can rejoin it
                 "hint": (f"set {provider.BYOK_ENV} (the key that submitted this job) and retry."
@@ -375,8 +345,6 @@ def _finalize(handle, status):
             res["seed"] = status.get("seed")
     if handle.get("duration_adjusted"):
         res["duration_adjusted"] = handle["duration_adjusted"]
-    if status.get("charge") is not None:   # managed per-call cost echo, same as the synchronous lane
-        res["charge"] = status["charge"]
     return _persist_media(res, handle.get("output_dir"), cap)
 
 
@@ -401,10 +369,10 @@ def _wait_for_job(handle, deadline_s=None):
 
 
 def _submit_or_run(capability, model, inp, kind, provider, route, output_dir, wait, deadline_s,
-                   adjusted=None, call_id=None):
+                   adjusted=None):
     """Submit a generation and either wait to completion or hand back a pending handle. Synchronous
-    providers (direct non-queued, e.g. elevenlabs speech) and a synchronous proxy return
-    the finished media directly — only queued jobs produce a handle."""
+    providers (non-queued, e.g. elevenlabs speech) return the finished media directly — only queued
+    jobs produce a handle."""
     if kind == "none":
         return {"ok": False, "error": "no_provider_configured", "hint": _setup_hint(capability, model)}
     if kind == "direct" and not hasattr(provider, f"{capability}_submit"):   # synchronous vendor
@@ -413,18 +381,13 @@ def _submit_or_run(capability, model, inp, kind, provider, route, output_dir, wa
         if adjusted and isinstance(res, dict):
             res["duration_adjusted"] = adjusted
         return _persist_media(res, output_dir, capability)
-    sub = _submit(capability, model, inp, kind, provider, route, call_id=call_id)
+    sub = _submit(capability, model, inp, kind, provider, route)
     if not sub.get("ok"):
         return sub
-    if kind == "proxy" and not sub.get("job_id"):     # proxy answered synchronously
-        if adjusted:
-            sub["duration_adjusted"] = adjusted
-        return _persist_media(sub, output_dir, capability)
     handle = _make_handle(capability, model, kind, sub, output_dir, adjusted,
                           provider_name=(route or {}).get("provider"))
     if capability == "video" and inp.get("duration") is not None:
-        # BYOK video_status reports no duration; carry the requested value so a rejoin reports the
-        # same duration the managed lane already does.
+        # video_status reports no duration; carry the requested value so a rejoin reports it.
         handle["requested_duration"] = inp["duration"]
     return handle if not wait else _wait_for_job(handle, deadline_s)
 
@@ -436,7 +399,7 @@ def job_status(job, wait=True, deadline_s=None):
     returns either the finished media or, if the job is still running, the same pending handle to
     call again; wait=False does a single check. Returns {ok, video|audio, ...} | pending handle |
     {ok: False, error, ...}."""
-    if not isinstance(job, dict) or job.get("provider") not in (set(_PROVIDERS) | {"proxy"}) \
+    if not isinstance(job, dict) or job.get("provider") not in _PROVIDERS \
             or not job.get("capability"):
         return {"ok": False, "error": "invalid job handle",
                 "hint": "pass the exact pending job object a prior generate/job_status call returned."}
@@ -483,8 +446,7 @@ def batch_envelope(results, noun):
 
 # -------------------------------------------------------------------------------- image
 def image_generate(prompt, model=None, aspect_ratio=None, resolution=None,
-                   reference_images=None, dry_run=False, output_dir=None, wait=True, deadline_s=None,
-                   call_id=None):
+                   reference_images=None, dry_run=False, output_dir=None, wait=True, deadline_s=None):
     """One image (text-to-image, or an edit when reference_images are supplied). The tool batches
     these — one call per request object. Images are submitted on the queue and polled: a fast image
     returns {ok, model, images} on the first poll, a slow one (heavy model / 4k / large batch) comes
@@ -530,7 +492,7 @@ def image_generate(prompt, model=None, aspect_ratio=None, resolution=None,
         return {"ok": False,
                 "error": f"the {route['provider']} route for {model} accepts at most "
                          f"{route.get('max_refs', 0)} reference image(s); got {len(refs)}.",
-                "hint": "drop the reference images, pick a model whose route supports edits, or use the managed key"}
+                "hint": "drop the reference images, or pick a model whose route supports edits"}
     enc, err = _encode_refs(refs)
     if err:
         return err
@@ -540,7 +502,6 @@ def image_generate(prompt, model=None, aspect_ratio=None, resolution=None,
                          "image_request_spec", "image_generate")
     return _submit_or_run(
         "image", model, inp, kind, provider, route, output_dir, wait, deadline_s,
-        call_id=call_id,
     )
 
 
@@ -553,14 +514,9 @@ def _nearest(value, allowed):
     return min(allowed, key=lambda a: (abs(a - value), a))
 
 
-# The tool-level media fields that choose a video endpoint (frame pins + reference kinds).
-_VIDEO_MEDIA_FIELDS = ("start_frame_image", "end_frame_image") + _VIDEO_REF_FIELDS
-
-
 def _resolve_video(base_route, populated):
     """The video endpoint chosen by the supplied media, plus the route carrying that endpoint's
-    id/media/limits. Shared by the BYOK `video_generate` and the managed path (`generate_managed`)
-    so endpoint resolution has ONE codepath and can't drift. Returns (ep, resolved), or (None, None)
+    id/media/limits. Returns (ep, resolved), or (None, None)
     when no single endpoint accepts `populated`."""
     ep = catalog.video_endpoint_for(base_route, populated)
     if ep is None:
@@ -576,7 +532,7 @@ def _resolve_video(base_route, populated):
 def video_generate(prompt, model=None, aspect_ratio=None, duration=None, resolution=None,
                    start_frame_image=None, end_frame_image=None, reference_images=None,
                    reference_videos=None, reference_audios=None, generate_audio=None,
-                   dry_run=False, output_dir=None, wait=True, deadline_s=None, call_id=None):
+                   dry_run=False, output_dir=None, wait=True, deadline_s=None):
     """Text / image / reference-to-video. Video generation is queued and long-running: the clip is
     submitted, then polled. With wait=True (default) this returns the finished {ok, model, video:{url},
     duration, ...} when it completes within one wait window, or a pending job handle ({status:
@@ -668,22 +624,15 @@ def video_generate(prompt, model=None, aspect_ratio=None, duration=None, resolut
             res["duration_adjusted"] = adjusted
         return res
     return _submit_or_run("video", model, inp, kind, provider, resolved, output_dir,
-                          wait, deadline_s, adjusted, call_id=call_id)
+                          wait, deadline_s, adjusted)
 
 
 # -------------------------------------------------------------------------------- audio
 def list_voices(search=None, gender=None, accent=None, age=None, use_case=None, language=None,
                 limit=8):
     """(payload) for the list_voices tool — the voices saved in the active account, each with labels
-    and a preview_url. Routes to whichever provider serves audio, so the managed lane returns our
-    account's voices and a BYO key returns the caller's own."""
+    and a preview_url. Routes to whichever provider serves audio."""
     kind, provider, _route = _select_route("audio", catalog.default_model("audio"))
-    if kind == "proxy":
-        # Managed lane: our own account's voices, resolved server-side via /proxy/voices.
-        return supercmo_env.proxy_request("voices", {
-            "search": search, "gender": gender, "accent": accent, "age": age,
-            "use_case": use_case, "language": language, "limit": limit},
-            call_id=f"voices-{uuid.uuid4().hex}")
     if kind != "direct" or not hasattr(provider, "list_voices"):
         return {"ok": False, "error": "no_provider_configured",
                 "hint": _setup_hint("audio", catalog.default_model("audio"))}
@@ -701,7 +650,7 @@ def list_voices(search=None, gender=None, accent=None, age=None, use_case=None, 
 
 def audio_generate(text=None, type="speech", model=None, voice=None, speed=None, stability=None,
                    similarity_boost=None, style=None, format=None, dry_run=False, output_dir=None,
-                   wait=True, deadline_s=None, call_id=None):
+                   wait=True, deadline_s=None):
     """Generate one standalone audio clip. Returns {ok, model, audio:{url|b64, path}} | {ok: False,
     error, ...}. `type` selects the mode; an unsupported value errors with the supported set."""
     if type not in catalog.AUDIO_TYPES:
@@ -756,7 +705,6 @@ def audio_generate(text=None, type="speech", model=None, voice=None, speed=None,
     else:
         res = _submit_or_run(
             "audio", model, inp, kind, provider, route, output_dir, wait, deadline_s,
-            call_id=call_id,
         )
     if adjusted and isinstance(res, dict) and res.get("ok"):
         res["adjusted"] = adjusted
@@ -764,7 +712,7 @@ def audio_generate(text=None, type="speech", model=None, voice=None, speed=None,
 
 
 # ------------------------------------------------------------------------- extract
-def url_extraction(url, prompt=None, schema=None, model=None, dry_run=False, call_id=None):
+def url_extraction(url, prompt=None, schema=None, model=None, dry_run=False):
     """Structured extraction from a web/product URL (fields + image URLs), guided by a prompt or
     JSON schema: returns {ok, data, metadata}. Without either, `data` is the page's own text
     ({markdown, truncated}), which costs less, and the result adds `branding` (the colours, fonts and
@@ -781,12 +729,11 @@ def url_extraction(url, prompt=None, schema=None, model=None, dry_run=False, cal
     inp = {"url": url, "prompt": (prompt or None), "schema": (schema or None)}
     kind, provider, route = _select_route("extract", model)
     return _dispatch("extract", model, inp, kind, provider, route, dry_run,
-                     "extract_request_spec", "extract_generate", proxy_timeout=_MANAGED_LONG_TIMEOUT,
-                     call_id=call_id)
+                     "extract_request_spec", "extract_generate")
 
 
 # ------------------------------------------------------------------------ research
-def social_research(platform, endpoint, params=None, dry_run=False, fields=None, call_id=None):
+def social_research(platform, endpoint, params=None, dry_run=False, fields=None):
     """Read-only structured public data from a social platform or ad library — competitor ads,
     profiles, posts, comments, search. `platform` + `endpoint` name the source (call
     list_research_sources to discover them); `params` is an object of that endpoint's query params.
@@ -807,7 +754,7 @@ def social_research(platform, endpoint, params=None, dry_run=False, fields=None,
     inp = {"platform": platform, "endpoint": endpoint, "params": params or {}}
     kind, provider, route = _select_route("research", model)
     out = _dispatch("research", model, inp, kind, provider, route, dry_run,
-                    "research_request_spec", "research_generate", call_id=call_id)
+                    "research_request_spec", "research_generate")
 
     if dry_run or not isinstance(out, dict) or not out.get("ok") or "data" not in out:
         return out
@@ -827,7 +774,7 @@ def social_research(platform, endpoint, params=None, dry_run=False, fields=None,
 
 
 # ------------------------------------------------------------------------ transcribe
-def transcribe(audio, language=None, model=None, dry_run=False, call_id=None):
+def transcribe(audio, language=None, model=None, dry_run=False):
     """Transcribe speech to text with word-level timestamps — feeds caption_video and competitor-ad
     audio analysis. `audio` is a local file path or an http(s) audio/video URL. Returns
     {ok, text, words:[{word, start, end}], duration, language} | {ok: False, error, ...}. Returns
@@ -842,11 +789,11 @@ def transcribe(audio, language=None, model=None, dry_run=False, call_id=None):
     inp = {"audio": audio, "language": language or None}
     kind, provider, route = _select_route("transcribe", model)
     return _dispatch("transcribe", model, inp, kind, provider, route, dry_run,
-                     "transcribe_request_spec", "transcribe_generate", call_id=call_id)
+                     "transcribe_request_spec", "transcribe_generate")
 
 
 # ------------------------------------------------------------------------ analysis
-def image_analysis(image, prompt=None, model=None, dry_run=False, call_id=None):
+def image_analysis(image, prompt=None, model=None, dry_run=False):
     """Vision analysis of a local image path or an image URL, answering `prompt`.
     Returns {ok, text} | {ok: False, error, ...}. Returns text, not media."""
     image = (image or "").strip() if isinstance(image, str) else image
@@ -861,10 +808,10 @@ def image_analysis(image, prompt=None, model=None, dry_run=False, call_id=None):
     inp = {"image": enc[0], "prompt": (prompt or None)}
     kind, provider, route = _select_route("analysis", model)
     return _dispatch("analysis", model, inp, kind, provider, route, dry_run,
-                     "analyze_request_spec", "analyze_generate", call_id=call_id)
+                     "analyze_request_spec", "analyze_generate")
 
 
-def video_analysis(video, prompt=None, model=None, dry_run=False, call_id=None):
+def video_analysis(video, prompt=None, model=None, dry_run=False):
     """Vision analysis of a local video path or a video URL, answering `prompt`.
     Returns {ok, text} | {ok: False, error, ...}. Returns text, not media. Analyzes a clip inline —
     a very large file may exceed the request limit."""
@@ -880,133 +827,7 @@ def video_analysis(video, prompt=None, model=None, dry_run=False, call_id=None):
     inp = {"video": enc[0], "prompt": (prompt or None)}
     kind, provider, route = _select_route("analysis", model)
     return _dispatch("analysis", model, inp, kind, provider, route, dry_run,
-                     "analyze_video_request_spec", "analyze_video_generate", call_id=call_id)
-
-
-# ------------------------------------------------- managed (server-side) generation for the proxy
-def can_serve_managed(capability, model):
-    """True when a server vendor key is set for a direct route of (capability, model). The managed
-    proxy checks this BEFORE charging — a missing server key is our misconfiguration (a 503), never
-    a user debit followed by a refund."""
-    return select_route(capability, model, allow_proxy=False)[0] == "direct"
-
-
-# Every agent-supplied media reference the managed proxy might inline or forward. Server-side these
-# must be http(s) URLs or data: URIs only — see _unsafe_managed_ref.
-_MANAGED_MEDIA_REF_FIELDS = (
-    "reference_images", "reference_videos", "reference_audios",
-    "start_frame_image", "end_frame_image", "image_url", "image", "video", "audio",
-)
-
-
-def _unsafe_managed_ref(inp):
-    """The first media-ref field in `inp` that is NOT an http(s) URL or a data: URI, else None. Server-
-    side, an agent-supplied bare/relative path or file:// URI would target the SERVER's filesystem (LFI),
-    never the caller's box, so the managed proxy refuses them (BYOK, on the caller's own machine, still
-    accepts local paths — they're encoded to data URIs before they ever reach here). An allowed http(s)
-    ref is still fetched behind the SSRF guard downstream (safe_fetch_bytes)."""
-    for field in _MANAGED_MEDIA_REF_FIELDS:
-        v = inp.get(field)
-        for r in (v if isinstance(v, list) else [v]):
-            if isinstance(r, str) and r.strip() and not r.strip().lower().startswith(
-                    ("http://", "https://", "data:")):
-                return field
-    return None
-
-
-def generate_managed(capability, model, inp):
-    """The ONE server-side entry the managed proxy calls. Resolves the route exactly as the BYOK
-    client does — including the video endpoint — then runs the provider with the SERVER key (read
-    from the resolved provider's BYOK_ENV in the process environment, the same key select_route
-    required). Returns the provider's raw result dict, or {ok: False, error, hint} on a resolution
-    failure. No persistence, no dry-run: the proxy owns billing + delivery. `inp` is
-    the semantic input the client posts to the proxy ({prompt, ...}; media refs already data-URI-encoded).
-
-    Provider method names are NOT uniformly `<cap>_generate`: analysis dispatches to
-    `analyze_generate` / `analyze_video_generate` by whether an image or a video was supplied."""
-    kind, provider, route = select_route(capability, model, allow_proxy=False)
-    if kind != "direct" or provider is None:
-        return {"ok": False, "error": "no_provider_configured",
-                "hint": f"no server vendor key for any {capability} route of '{model}'"}
-    bad = _unsafe_managed_ref(inp)
-    if bad is not None:
-        return {"ok": False, "error": "unsafe_reference",
-                "hint": f"managed generation accepts only http(s) URLs or data: URIs for `{bad}` — a "
-                        "local path or file:// is not allowed server-side."}
-    key = _key(provider)
-    if capability == "video":
-        populated = {f for f in _VIDEO_MEDIA_FIELDS if inp.get(f)}
-        ep, route = _resolve_video(route, populated)
-        if ep is None:
-            return {"ok": False, "error": "unsupported_media_combination",
-                    "hint": f"{model} can't take that combination of inputs in one call"}
-        gen_attr = "video_generate"
-    elif capability == "analysis":
-        gen_attr = "analyze_video_generate" if inp.get("video") else "analyze_generate"
-    else:
-        gen_attr = f"{capability}_generate"          # image_generate / audio_generate / extract_generate
-    return getattr(provider, gen_attr)(route, {"model": model, **inp}, key)
-
-
-def request_spec_managed(capability, model, inp):
-    """The exact vendor request `generate_managed` would send for this input — WITHOUT sending it.
-    Returns {ok: True, provider, url, body} | {ok: False, error, hint}.
-
-    Same route + endpoint resolution as generate_managed, so a caller can inspect a call against the
-    vendor that will actually run it. It lives beside generate_managed deliberately: a second
-    implementation of "which endpoint, which params" would drift from the one that generates."""
-    kind, provider, route = select_route(capability, model, allow_proxy=False)
-    if kind != "direct" or provider is None:
-        return {"ok": False, "error": "no_provider_configured",
-                "hint": f"no server vendor key for any {capability} route of '{model}'"}
-    if capability == "video":
-        populated = {f for f in _VIDEO_MEDIA_FIELDS if inp.get(f)}
-        ep, route = _resolve_video(route, populated)
-        if ep is None:
-            return {"ok": False, "error": "unsupported_media_combination",
-                    "hint": f"{model} can't take that combination of inputs in one call"}
-    spec_attr = "analyze_request_spec" if capability == "analysis" else f"{capability}_request_spec"
-    build = getattr(provider, spec_attr, None)
-    if build is None:
-        return {"ok": False, "error": "no_request_spec",
-                "hint": f"the {route['provider']} provider cannot describe a {capability} request"}
-    spec = build(route, {"model": model, **inp})
-    return {"ok": True, "provider": route["provider"], "url": spec.get("url"),
-            "body": spec.get("body")}
-
-
-def research_managed(inp, key):
-    """Run a research call server-side with an EXPLICIT key supplied by the caller — the same
-    server-side seam as generate_managed, but the key is passed in rather than read from the env.
-    The caller owns the key, so this resolves the route straight from the catalog and does NOT gate
-    on is_available (which reads the env key). Returns the provider's raw result dict
-    ({ok, platform, endpoint, data} | {ok: False, error, ...})."""
-    routes = catalog.routes_of("research", catalog.default_model("research"))
-    provider = _PROVIDERS.get(routes[0]["provider"]) if routes else None
-    if provider is None:
-        return {"ok": False, "error": "no_provider_configured", "hint": "no research route on this host"}
-    return provider.research_generate(routes[0], {"model": "social-research", **inp}, key)
-
-
-def list_voices_managed(filters):
-    """Server-side voice discovery for the managed proxy: our own audio account's voices, read with
-    the server key. `filters` = {search, gender, accent, age, use_case, language, limit}. Returns the
-    SAME payload shape the BYO `list_voices` returns, so a managed user has full voice discovery."""
-    kind, provider, _route = select_route("audio", catalog.default_model("audio"), allow_proxy=False)
-    if kind != "direct" or not hasattr(provider, "list_voices"):
-        return {"ok": False, "error": "no_voices_available",
-                "hint": "the managed audio provider is not configured server-side."}
-    f = filters or {}
-    voices, problem = provider.list_voices(
-        _key(provider), search=f.get("search"), limit=int(f.get("limit") or 8),
-        gender=f.get("gender"), accent=f.get("accent"), age=f.get("age"),
-        use_case=f.get("use_case"), language=f.get("language"))
-    if voices is None:
-        return {"ok": False, "error": "no_voices_available", "hint": problem}
-    if not voices:
-        return {"ok": True, "count": 0, "voices": [], "hint": problem}
-    return {"ok": True, "count": len(voices), "voices": voices,
-            "hint": "pass a row's `voice_id` as `voice` on audio_generate; play `preview_url` to audition it."}
+                     "analyze_video_request_spec", "analyze_video_generate")
 
 
 if __name__ == "__main__":
@@ -1127,28 +948,13 @@ if __name__ == "__main__":
     assert audio_generate("hi", voice=_V, stability="Creative", dry_run=True)["error"] == (
         "stability must be a number; got 'Creative'.")
 
-    _clear(); os.environ["SUPERCMO_API_KEY"] = "k"     # managed fallback when no BYO key
-    assert image_generate("x", model="nano-banana", dry_run=True)["route"] == "proxy"
-    assert video_generate("x", model="seedance-2.0", dry_run=True)["route"] == "proxy"
-    assert audio_generate("hi", voice="V"*20, dry_run=True)["route"] == "proxy"
-    # the managed lane now browses OUR account's voices via /proxy/voices (stub the network)
-    _real_pr = supercmo_env.proxy_request
-    supercmo_env.proxy_request = lambda cap, body, **kw: {"ok": True, "_cap": cap, "voices": [{"voice_id": "srv"}]}
-    try:
-        _mv = list_voices(search="warm")
-        assert _mv["ok"] and _mv["_cap"] == "voices" and _mv["voices"][0]["voice_id"] == "srv", _mv
-    finally:
-        supercmo_env.proxy_request = _real_pr
-    # list_voices_managed: server-side discovery with the server key (stub the provider)
-    _clear(); _ds(True)
-    _real_lv = _elevenlabs.list_voices
-    _elevenlabs.list_voices = lambda key, **kw: ([{"voice_id": "acct1"}], None)
-    try:
-        _r = list_voices_managed({"search": "warm", "limit": 3})
-        assert _r["ok"] and _r["voices"][0]["voice_id"] == "acct1", _r
-    finally:
-        _elevenlabs.list_voices = _real_lv
+    # a leftover SuperCMO key never takes over: without DeepSpace, every call asks for the login
     _clear(); os.environ["SUPERCMO_API_KEY"] = "k"
+    for _r in (image_generate("x", model="nano-banana", dry_run=True),
+               video_generate("x", model="seedance-2.0", dry_run=True),
+               audio_generate("hi", voice="V"*20, dry_run=True), list_voices()):
+        assert _r["error"] == "no_provider_configured" and "deepspace auth login" in _r["hint"], _r
+    _clear()
 
     # ---- image resolution is validated like video's: a tier the model can't render errors ----
     _clear(); os.environ["WAVESPEED_API_KEY"] = "k"
@@ -1257,83 +1063,6 @@ if __name__ == "__main__":
     _clear()
     assert video_generate("x", model="seedance-2.0")["error"] == "no_provider_configured"
 
-    # ---- request_spec_managed: the same resolution as generate_managed, without generating ----
-    _clear(); os.environ["WAVESPEED_API_KEY"] = "k"
-    _rs = request_spec_managed("image", "nano-banana-pro", {"prompt": "x", "aspect_ratio": "16:9"})
-    assert _rs["ok"] and _rs["provider"] == "wavespeed", _rs
-    assert _rs["url"].endswith("/google/nano-banana-pro/text-to-image"), _rs
-    assert _rs["body"]["aspect_ratio"] == "16:9" and _rs["body"]["prompt"] == "x", _rs
-    # video resolves the endpoint the same way generate_managed does (start+end → image-to-video)
-    _rv = request_spec_managed("video", "veo-3.1", {"prompt": "x", "start_frame_image": "https://x/a.png",
-                                                   "end_frame_image": "https://x/b.png", "duration": 8})
-    assert _rv["ok"] and _rv["url"].endswith("/google/veo3.1/image-to-video"), _rv
-    assert _rv["body"]["last_image"] == "https://x/b.png" and _rv["body"]["duration"] == 8, _rv
-    # the flag moves it to the other vendor, ids and param names and all
-    _ds(True); os.environ[_PROVIDER_OVERRIDE_ENV] = "fal"
-    _rf = request_spec_managed("video", "veo-3.1", {"prompt": "x", "start_frame_image": "https://x/a.png",
-                                                   "end_frame_image": "https://x/b.png", "duration": 8})
-    assert _rf["provider"] == "fal" and _rf["body"]["model_id"].endswith("/first-last-frame-to-video"), _rf
-    assert _rf["body"]["input"]["last_frame_url"] == "https://x/b.png" and _rf["body"]["input"]["duration"] == "8s", _rf
-    os.environ.pop(_PROVIDER_OVERRIDE_ENV)
-    # a combination no endpoint accepts is reported, not priced
-    assert request_spec_managed("video", "grok-imagine-video",
-                                {"prompt": "x", "start_frame_image": "a", "reference_images": ["b"]}
-                                )["error"] == "unsupported_media_combination"
-    _clear()
-    assert request_spec_managed("image", "nano-banana", {"prompt": "x"})["error"] == "no_provider_configured"
-
-    # ---- generate_managed: the ONE server-side entry the proxy calls (stub providers, no network) ----
-    _seen = {}
-    def _capture(name):
-        def _fn(route, payload, key):
-            _seen[name] = {"route": route, "payload": payload, "key": key}
-            return {"ok": True, "model": payload.get("model"), name: {"url": "x"}}
-        return _fn
-
-    _clear(); _ds(True)
-    _save = {(_fal, a): getattr(_fal, a) for a in ("image_generate", "video_generate")}
-    for (m, a) in _save:
-        setattr(m, a, _capture(a))
-    r = generate_managed("image", "nano-banana", {"prompt": "x", "reference_images": []})
-    assert r["ok"] and _seen["image_generate"]["route"]["provider"] == "fal" and _seen["image_generate"]["key"] is None, r
-    # video: the resolved route must carry a concrete endpoint id (the base route has none)
-    generate_managed("video", "seedance-2.0", {"prompt": "x"})
-    assert _seen["video_generate"]["route"]["id"].endswith("text-to-video"), _seen["video_generate"]["route"]
-    generate_managed("video", "seedance-2.0", {"prompt": "x", "start_frame_image": "data:,x"})
-    assert _seen["video_generate"]["route"]["id"].endswith("image-to-video"), _seen["video_generate"]["route"]
-    for (m, a), f in _save.items():
-        setattr(m, a, f)
-    # analysis dispatches to analyze_generate vs analyze_video_generate by the input key
-    _clear(); _ds(True); _seen.clear()
-    _saveg = {a: getattr(_gemini, a) for a in ("analyze_generate", "analyze_video_generate")}
-    for a in _saveg:
-        setattr(_gemini, a, _capture(a))
-    generate_managed("analysis", "gemini-flash-latest", {"image": "data:,x", "prompt": None})
-    assert "analyze_generate" in _seen and "analyze_video_generate" not in _seen, _seen
-    _seen.clear()
-    generate_managed("analysis", "gemini-flash-latest", {"video": "data:,x", "prompt": None})
-    assert "analyze_video_generate" in _seen, _seen
-    for a, f in _saveg.items():
-        setattr(_gemini, a, f)
-    # no server key -> clean no_provider_configured (never raises)
-    _clear()
-    assert generate_managed("image", "nano-banana", {"prompt": "x"})["error"] == "no_provider_configured"
-    # can_serve_managed: server-key readiness (the proxy checks this BEFORE charging)
-    assert can_serve_managed("image", "nano-banana") is False
-    _ds(True)
-    assert can_serve_managed("image", "nano-banana") is True
-    assert can_serve_managed("audio", "eleven-v3") is True        # speech runs through DeepSpace too
-    _clear()
-
-    # ---- server-side reference safety (Step 8): the managed entry must refuse a local/file:// ref
-    # (it would read the SERVER's disk, not the caller's) and SSRF-guard any http(s) it fetches ----
-    assert _unsafe_managed_ref({"reference_images": ["data:,x", "https://e/i.png"]}) is None
-    for _bad in ("file:///etc/passwd", "/etc/shadow", "~/.ssh/id_rsa", "../s"):
-        assert _unsafe_managed_ref({"image": _bad}) == "image", _bad
-    _ds(True)                                   # provider resolves → reach the ref gate
-    assert generate_managed("image", "nano-banana",
-                            {"prompt": "x", "reference_images": ["file:///etc/passwd"]}
-                            )["error"] == "unsafe_reference"       # returns before any provider call
     _clear()
     # an agent-supplied URL fetched server-side (e.g. gemini vision) can't reach metadata / loopback / RFC1918
     for _ssrf in ("http://169.254.169.254/latest/meta-data/", "http://127.0.0.1/", "http://10.0.0.1/"):

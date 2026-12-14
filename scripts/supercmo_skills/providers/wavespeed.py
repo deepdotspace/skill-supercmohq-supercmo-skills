@@ -25,7 +25,6 @@ key gets Bronze, so the batch tools fan out to this floor rather than 429-ing on
 import base64
 import json
 import os
-import time
 import uuid
 
 import supercmo_env
@@ -39,10 +38,6 @@ _UPLOAD = f"{BASE}/media/upload/binary"
 _STATUS_POLL_TIMEOUT = 15   # per status poll: short + single attempt, so one unanswered poll can't
                             # freeze the caller's wait budget (the caller paces its own retry loop)
 _PENDING_STATES = ("created", "processing")
-_POLL_INTERVAL = 3       # seconds between status polls on the blocking path
-_MAX_POLLS = 150         # ceiling ≈ 450s sleep + per-poll network, kept UNDER the MCP client's 600s
-                         # per-call timeout so the tool returns its own clean "timed out" instead of
-                         # being hard-killed by the caller
 _UPLOAD_EXT = {"image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png", "image/webp": ".webp",
                "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
                "audio/mpeg": ".mp3", "audio/mp3": ".mp3", "audio/wav": ".wav"}
@@ -186,25 +181,6 @@ def _outputs(result):
     return [o for o in ((result or {}).get("outputs") or []) if isinstance(o, str) and o]
 
 
-def _queue_run(endpoint, body, key):
-    """Submit + blocking poll to completion (stdlib sleep, `_MAX_POLLS` bound). Used by the
-    server-side managed lane, which owns its own call; the BYOK path submits and rejoins instead.
-    Returns (result_data, None) | (None, error_dict)."""
-    sub = queue_submit(endpoint, body, key)
-    if not sub.get("ok"):
-        return None, sub
-    for _ in range(_MAX_POLLS):
-        st = queue_status(sub["status_url"], sub["response_url"], key)
-        if not st.get("ok"):
-            if st.get("terminal"):
-                return None, st
-        elif st.get("done"):
-            return st["result"], None
-        time.sleep(_POLL_INTERVAL)
-    supercmo_env.dbg(f"wavespeed queue TIMED OUT after {_MAX_POLLS} polls")
-    return None, {"ok": False, "error": "wavespeed queue timed out"}
-
-
 # ---------------------------------------------------------------------------------------- image
 def _build_input(route, payload):
     """The submit body for an image endpoint. `sizes` maps our ratio string to whatever this model
@@ -245,23 +221,6 @@ def image_submit(route, payload, key):
                 f"reference image(s); got {len(refs)}."}
     payload = _upload_media(payload, key)
     return queue_submit(_endpoint(route, payload), _build_input(route, payload), key)
-
-
-def image_generate(route, payload, key):
-    """Blocking image call (submit + poll). The BYOK path uses image_submit/image_status instead;
-    this is the entry the server-side managed lane calls. Returns {ok, model, images} | {ok: False}."""
-    refs = payload.get("reference_images") or []
-    if len(refs) > route["max_refs"]:
-        return {"ok": False, "error": f"{payload.get('model')} accepts at most {route['max_refs']} "
-                f"reference image(s); got {len(refs)}."}
-    payload = _upload_media(payload, key)
-    result, err = _queue_run(_endpoint(route, payload), _build_input(route, payload), key)
-    if err:
-        return err
-    images = _images(result)
-    if not images:
-        return {"ok": False, "error": "no images returned", "detail": json.dumps(result)[:500]}
-    return {"ok": True, "model": payload.get("model"), "images": images}
 
 
 def image_status(status_url, response_url, key):
@@ -330,20 +289,6 @@ def video_submit(route, payload, key):
     {ok, request_id, status_url, response_url} | {ok: False, ...}. The client waits/rejoins."""
     payload = _upload_media(payload, key)
     return queue_submit(route["id"], _build_video_input(route, payload), key)
-
-
-def video_generate(route, payload, key):
-    """Blocking video call (submit + poll). The BYOK path uses video_submit/video_status instead;
-    this is the entry the server-side managed lane calls."""
-    payload = _upload_media(payload, key)
-    result, err = _queue_run(route["id"], _build_video_input(route, payload), key)
-    if err:
-        return err
-    vid = _video(result)
-    if not vid:
-        return {"ok": False, "error": "no video returned", "detail": json.dumps(result)[:500]}
-    return {"ok": True, "model": payload.get("model"), "video": vid,
-            "duration": payload.get("duration")}
 
 
 def video_status(status_url, response_url, key):

@@ -351,8 +351,7 @@ LIST_AUDIO_MODELS_REQUIRED = []
 # ---------------------------------------------------------------------------- list_voices
 LIST_VOICES_DESCRIPTION = (
     "Find a voice to speak with, and get the `voice_id` that audio_generate requires. Returns the "
-    "voices saved in the active ElevenLabs account — the user's own on their key, or the shared "
-    "SuperCMO set on a managed key — each with its gender, accent, age, use-case and a "
+    "voices saved in the ElevenLabs account DeepSpace uses — each with its gender, accent, age, use-case and a "
     "`preview_url` you can hand the user so they hear it before committing. "
     "Filter by what the brief actually demands (a stated gender or accent is not negotiable) and "
     "keep `limit` small: offer a few candidates with their previews rather than a long list. "
