@@ -448,7 +448,7 @@ VIDEO_MODELS = {
         "speed-optimised Seedance 2.0 at ~33% lower cost, same native audio and reference support; "
         "the draft tier when you'll re-run the winner on the standard model",
         _ws_seedance("bytedance/seedance-2.0-fast", "$0.20/s at 720p ($0.10 480p, $0.50 1080p, $1.00 4k)"),
-        _seedance("bytedance/seedance-2.0/fast", ["480p", "720p", "1080p", "4k"],
+        _seedance("bytedance/seedance-2.0/fast", ["480p", "720p"],
                   price="see fal.ai/models")),
     "seedance-2.0-mini": _one("Seedance 2.0 Mini (ByteDance)",
         "faster, lower-cost Seedance with native audio",

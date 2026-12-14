@@ -14,6 +14,8 @@ Turn a product into a finished commercial video. One flow, with two optional ste
 
 ## Before you start
 
+This skill needs the fork's `supercmo` MCP server, which provides the tools below. Install it as the Claude Code plugin from a clone (`claude plugin marketplace add ./skill-supercmohq-supercmo-skills`, then `claude plugin install supercmo@superCMO-skills`), or in any other host run `uvx --from git+https://github.com/deepdotspace/skill-supercmohq-supercmo-skills supercmo-skills`.
+
 The SuperCMO tools (`video_generate`, `image_generate`, `audio_generate`, `image_analysis` and the rest) run their model calls through DeepSpace. Check `deepspace auth whoami`; if it fails, ask the user to run:
 
 ```bash
@@ -21,7 +23,7 @@ npm install -g deepspace
 deepspace auth login
 ```
 
-Usage is billed to their DeepSpace account at the provider's cost, so they need no fal, ElevenLabs or Gemini keys. Under the hood a clip is `deepspace integrations invoke fal/run-model --json -y -d '{"model_id":"bytedance/seedance-2.0/fast/image-to-video","input":{...}}'`, then `fal/get-result` until it completes; the tools do this for you.
+Usage is billed to their DeepSpace account at the provider's cost, so they need no fal, ElevenLabs or Gemini keys. Under the hood a clip is `deepspace integrations invoke fal/run-model --json -y -f body.json`, where `body.json` holds `{"model_id": "bytedance/seedance-2.0/fast/image-to-video", "input": {...}}`, then `fal/get-result` until it completes, fails or hits the time limit; the tools do this for you.
 
 ## Workflow
 

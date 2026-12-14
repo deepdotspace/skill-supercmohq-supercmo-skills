@@ -34,7 +34,7 @@ def is_available():
     return supercmo_env.deepspace_ready()
 
 
-# --------------------------------------------------------------------- image (sync)
+# --------------------------------------------------------------------- image (queue)
 def _build_input(route, payload):
     p = dict(route.get("defaults", {}))
     p["prompt"] = payload["prompt"]
@@ -64,20 +64,6 @@ def _images(parsed):
         if isinstance(img, dict) and img.get("url"):
             out.append({k: img[k] for k in ("url", "width", "height", "content_type") if img.get(k) is not None})
     return out
-
-
-def image_generate(route, payload, key):
-    """fal image call (submit + wait). Returns {ok, model, images, seed} | {ok: False, ...}."""
-    refs = payload.get("reference_images") or []
-    if len(refs) > route["max_refs"]:
-        return {"ok": False, "error": f"{payload.get('model')} accepts at most {route['max_refs']} reference image(s); got {len(refs)}."}
-    parsed, err = _queue_run(_endpoint(route, payload), _build_input(route, payload), key)
-    if err:
-        return err
-    images = _images(parsed)
-    if not images:
-        return {"ok": False, "error": "no images returned", "detail": json.dumps(parsed)[:500]}
-    return {"ok": True, "model": payload.get("model"), "images": images, "seed": parsed.get("seed")}
 
 
 def image_submit(route, payload, key):
@@ -158,13 +144,14 @@ def queue_submit(endpoint, fal_input, key=None):
 
 def queue_status(request_id, response_url=None, key=None):
     """One status check on a submitted job. While the job runs → {ok: True, done: False, state}.
-    On completion → {ok: True, done: True, result: <fal output>, cost_usd}. A rate limit or timeout
-    → {ok: False, transient: True, ...} (keep polling). A failed job → {ok: False, terminal: True}."""
+    On completion → {ok: True, done: True, result: <fal output>, cost_usd}. A failed status call
+    (rate limit, timeout, network) → {ok: False, transient: True, ...}: polling is free and bounded
+    by the caller, so it keeps polling rather than report a live job as failed. A job in FAILED,
+    ERROR or CANCELLED → {ok: False, terminal: True}."""
     res = supercmo_env.deepspace_invoke("fal/get-result", {"request_id": request_id},
                                         timeout=60, retries=2)
     if res.get("ok") is False:
-        kind = "transient" if res.get("transient") or supercmo_env._rate_limited(res) else "terminal"
-        return {"ok": False, kind: True, "error": str(res.get("error") or "status check failed"),
+        return {"ok": False, "transient": True, "error": str(res.get("error") or "status check failed"),
                 "detail": json.dumps(res)[:500]}
     d = res.get("data") or {}
     state = d.get("status")
@@ -179,21 +166,24 @@ def queue_status(request_id, response_url=None, key=None):
 
 
 def _queue_run(endpoint, fal_input, key=None):
-    """Submit + blocking poll to COMPLETED (stdlib sleep, `_MAX_POLLS` bound). Retained for the sync
-    path and tests. Returns (parsed_result, None) | (None, error_dict)."""
+    """Submit + blocking poll to COMPLETED (stdlib sleep, `_MAX_POLLS` bound). A transient poll error
+    keeps polling; a failed job or the time limit stops it, and a timeout reports the job id so the
+    caller never resubmits a job that may still be running. Returns (parsed_result, None) |
+    (None, error_dict)."""
     sub = queue_submit(endpoint, fal_input, key)
     if not sub.get("ok"):
         return None, sub
     t0 = time.time()
     for _ in range(_MAX_POLLS):
         st = queue_status(sub["status_url"], sub["response_url"], key)
-        if not st.get("ok"):
+        if not st.get("ok") and not st.get("transient"):
             return None, st
         if st.get("done"):
             return st["result"], None
         time.sleep(_POLL_INTERVAL)
     supercmo_env.dbg(f"queue TIMED OUT after {time.time() - t0:.0f}s / {_MAX_POLLS} polls")
-    return None, {"ok": False, "error": "fal queue timed out"}
+    return None, {"ok": False, "error": "fal queue timed out; the job may still finish",
+                  "request_id": sub["request_id"]}
 
 
 # --------------------------------------------------------------------- video (queue)
@@ -242,18 +232,6 @@ def _video(parsed):
     if isinstance(v, str) and v:        # a bare-string video URL is also accepted
         return {"url": v}
     return None
-
-
-def video_generate(route, payload, key):
-    """fal video call (queued, blocking). Returns {ok, model, video:{url}, duration} | {ok: False, ...}."""
-    parsed, err = _queue_run(route["id"], _build_video_input(route, payload), key)
-    if err:
-        return err
-    vid = _video(parsed)
-    if not vid:
-        return {"ok": False, "error": "no video returned", "detail": json.dumps(parsed)[:500]}
-    return {"ok": True, "model": payload.get("model"), "video": vid,
-            "duration": vid.get("duration") or payload.get("duration")}
 
 
 def video_submit(route, payload, key):
@@ -330,6 +308,15 @@ if __name__ == "__main__":
         assert not bad["ok"] and bad["terminal"] and bad["error"] == "content policy", bad
         _script[:] = [{"ok": False, "code": "upstream_provider_error", "error": "fal API error 429"}]
         assert queue_status("r1").get("transient"), "a rate-limited poll must keep the job alive"
+        _script[:] = [{"ok": False, "code": "request_failed", "error": "fetch failed"}]
+        assert queue_status("r1").get("transient"), "a failed poll must not fail a live job"
+        _script[:] = [{"ok": True, "data": {"jobId": "r3"}}, {"ok": False, "error": "fetch failed"},
+                      {"ok": True, "data": {"status": "COMPLETED", "output": {"images": []}}}]
+        _real_sleep, time.sleep = time.sleep, lambda _s: None
+        try:
+            assert _queue_run("x", {"prompt": "y"}) == ({"images": []}, None)
+        finally:
+            time.sleep = _real_sleep
         _script[:] = [{"ok": False, "error": "boom"}]
         bad = queue_submit("x", {"prompt": "y"})
         assert not bad["ok"] and bad["error"] == "boom", bad
