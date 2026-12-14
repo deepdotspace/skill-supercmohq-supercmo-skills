@@ -12,6 +12,17 @@ metadata:
 
 Turn a product into a finished commercial video. One flow, with two optional steps: a voiceover (on by default) and an actor (only where a person is on camera).
 
+## Before you start
+
+The SuperCMO tools (`video_generate`, `image_generate`, `audio_generate`, `image_analysis` and the rest) run their model calls through DeepSpace. Check `deepspace auth whoami`; if it fails, ask the user to run:
+
+```bash
+npm install -g deepspace
+deepspace auth login
+```
+
+Usage is billed to their DeepSpace account at the provider's cost, so they need no fal, ElevenLabs or Gemini keys. Under the hood a clip is `deepspace integrations invoke fal/run-model --json -y -d '{"model_id":"bytedance/seedance-2.0/fast/image-to-video","input":{...}}'`, then `fal/get-result` until it completes; the tools do this for you.
+
 ## Workflow
 
 **The ad runs on `seedance-2.0-fast` unless the user named a model, and is delivered `9:16` unless the user explicitly asked for another ratio.**
@@ -135,7 +146,7 @@ A single clip needs no stitching. Return the finished ad's URL and local file pa
 - **The user changes something after approving the concept** — redo from the earliest step the change touches. A different presenter or setting means new sheets and new clips; a different shot means only that clip's sheet and prompt; a different line means only the script and that clip's prompt.
 - **`video_stitch` isn't available** — return the clips in order and say they aren't joined.
 - **The brief is a general video, b-roll, or a photo to animate, with no product being sold** → `generating-videos`. **A creator or customer sharing their own take on the product** — a review, unboxing, try-on or testimonial → `generating-ugc-videos`. Route out rather than forcing it into an ad.
-- **`error: "no_provider_configured"`** on any tool → relay the tool's `hint` (the user must set their key).
+- **`error: "no_provider_configured"`** on any tool → relay the tool's `hint` (usually: install the `deepspace` CLI and run `deepspace auth login`).
 
 ## Reference
 

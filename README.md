@@ -1,3 +1,14 @@
+> **DeepSpace fork.** This is a private DeepSpace fork of [SupercmoHQ/superCMO-skills](https://github.com/SupercmoHQ/superCMO-skills) by SuperCMO (Kshitiz Kumar), used under the Apache-2.0 licence. Its model and data calls run through DeepSpace, so you only need a DeepSpace account: `npm install -g deepspace && deepspace auth login`.
+>
+> Adapted skills: `skills/generating-ad-videos` (a product ad or commercial: storyboarded Seedance clips with voiceover, stitched into one spot), `skills/supercmo-setup` (checks the DeepSpace login instead of selling a SuperCMO key).
+> Not adapted yet: adapting-formats, analyzing-brand, analyzing-own-ads, analyzing-products, cloning-video-ads, generating-ai-actors, generating-audio, generating-cartoon-videos, generating-image-ads, generating-images, generating-product-photos, generating-storyboards, generating-ugc-videos, generating-videos, identifying-competitors, onboarding-user, planning-campaigns, researching-competitor-ads, writing-ad-copy, writing-video-prompts, writing-video-scripts. They share the same MCP server, so their image, video, speech and analysis calls also go through DeepSpace, but they have not been tested here. Social research still needs a ScrapeCreators key.
+> What we changed:
+> - fal image and video calls now go through `deepspace integrations invoke fal/run-model` and `fal/get-result` (the shared `deepspace_invoke` in `scripts/supercmo_env.py`).
+> - Speech and voice lists go through DeepSpace's ElevenLabs integration; transcription uses ElevenLabs Scribe v2 on fal; image and video analysis use Gemini Flash through OpenRouter on fal; URL reads use DeepSpace's Firecrawl.
+> - Removed the opt-out usage telemetry (`telemetry.py`, its call sites, `TELEMETRY.md` and the install notice).
+> - Removed the hosted-product promo and the "sign in and buy SuperCMO credits" setup path from the docs and setup hints.
+> - The Claude Code plugin now runs this fork's own MCP server (`uvx --from ${CLAUDE_PLUGIN_ROOT}`), not the upstream PyPI package.
+
 <div align="center">
 
 <img src="assets/logo.png" alt="SuperCMO" width="120" />
@@ -18,16 +29,10 @@ Just provide a product photo and a brief. The agent extracts the product details
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/SupercmoHQ/superCMO-skills/validate.yml?branch=main&label=CI)](https://github.com/SupercmoHQ/superCMO-skills/actions)
 
-**Install in one command** — into Claude Code, Cursor and Codex, whichever you have (needs
-[`uv`](https://docs.astral.sh/uv/getting-started/installation/)):
+**Install** (needs [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and a DeepSpace
+login): see [Install](#install) for this fork.
 
-```bash
-npx --yes @supercmo/skills@0.1.27 --all
-```
-
-For Cursor, run it in your project with `--cursor --project-dir .` so the skills land there too.
-
-Then ask your agent to "set me up": bring your own model keys, or sign in and pay per use with SuperCMO's.
+Then ask your agent to "set me up": it checks your DeepSpace login.
 If the skills are useful to you, a ⭐ helps other people find them.
 
 <details open>
@@ -69,15 +74,13 @@ If the skills are useful to you, a ⭐ helps other people find them.
 
 - [See how it works](#see-how-it-works)
 - [Quick start](#quick-start)
-- [Hosted SuperCMO](#hosted-supercmo)
 - [Start from a product photo](#start-from-a-product-photo)
 - [Why SuperCMO Skills?](#why-supercmo-skills)
 - [How the skills work together](#how-the-skills-work-together)
 - [The Marketing Production Pipeline](#the-marketing-production-pipeline)
 - [Install](#install)
-- [Set up a key](#set-up-a-key)
+- [Set up](#set-up)
 - [Security & trust](#security--trust)
-- [Telemetry](#telemetry)
 - [Community](#community)
 - [Contributing](#contributing)
 - [License](#license)
@@ -100,36 +103,10 @@ The best part? You stay in charge all along.
 
 ## Quick start
 
-**Paste this to your coding agent** (Cursor, Codex, …):
-
-```
-Run `npx --yes @supercmo/skills@0.1.27 --all`. Once it's installed, run the supercmo-setup skill to complete the setup.
-```
-
-Prefer to run it yourself:
-
-```bash
-npx --yes @supercmo/skills@0.1.27 --all   # every detected host
-```
-
-Run the **supercmo-setup** skill or ask your agent to "set me up".
+Install as below ([Install](#install)), then run the **supercmo-setup** skill or ask your agent to
+"set me up".
 
 Prefer a preview before spending? Every generation supports `dry_run` — the exact request, no API call.
-
----
-
-## Hosted SuperCMO
-
-Rather not set anything up? [SuperCMO](https://getsupercmo.ai) runs these same skills for you, in the
-browser:
-
-- **No setup** — sign in and start; nothing to install, no keys to manage.
-- **A workspace per brand** — a private sandbox where the agent runs code and keeps your files.
-- **Publishing** — connect your accounts, approve a post, and it goes out to Instagram (Business
-  account), a Facebook Page, LinkedIn (your profile), YouTube or Reddit.
-- **A calendar** — your scheduled posts and recurring tasks in one place, to edit or cancel.
-
-[Try SuperCMO →](https://getsupercmo.ai)
 
 ---
 
@@ -166,7 +143,7 @@ Works inside **Claude Code, Cursor, Codex, Hermes** - any agent that supports th
 | **The right model, picked for you** | Every AI image/video model works differently and needs different prompting. Knowing that Veo wants one kind of prompt and Kling another — and which to reach for in the first place — is most of the work. SuperCMO's skills already know. You write the brief; it handles the rest. |
 | **Consistency across every shot** | One good clip is easy. Ten clips where the product and the face stay identical is the part that breaks. SuperCMO storyboards before it renders and locks a reference into every generation, so continuity holds across the whole cut. |
 | **Editing included** | It doesn't just hand back a raw 10-second clip. It generates the media, splits long clips, trims footage, adds voiceover, and stitches everything into a finished asset. |
-| **Pay per use, no subscription** | Most marketing tools charge monthly whether you use them or not. SuperCMO doesn't — bring your own vendor keys (free), or generate on SuperCMO's keys and pay per use. No lock-in. |
+| **Pay per use, no subscription** | Most marketing tools charge monthly whether you use them or not. This fork runs on your DeepSpace account, billed per use at the provider's cost. No lock-in. |
 | **Runs where you already work** | Inside Claude Code, Cursor, OpenAI Codex, Hermes, Openclaw, or any agent that supports the Agent Skills spec. Your keys and files stay on your machine. |
 
 ---
@@ -247,82 +224,39 @@ server runs via `uvx`, which provisions Python and the server for you (nothing t
 root `pyproject.toml` / `package.json` are packaging scaffolding — you don't build anything by hand to
 run or contribute to the skills.
 
-**npx installer** - registers the MCP server via each host's own mechanism (`codex`/`claude mcp add` where a CLI exists; a `.cursor/mcp.json` for Cursor) and places the skills. One command does every detected host:
+**This fork** installs from a clone, so the MCP server is this repo's code (the upstream npx
+installer, Codex plugin and `.mcpb` bundle still fetch the upstream PyPI package):
 
 ```bash
-npx --yes @supercmo/skills@0.1.27 --claude               # Claude Code
-npx --yes @supercmo/skills@0.1.27 --cursor --project-dir .  # Cursor (per project)
-npx --yes @supercmo/skills@0.1.27 --codex                # Codex
-npx --yes @supercmo/skills@0.1.27 --all                  # every detected host
+git clone https://github.com/deepdotspace/skill-supercmohq-supercmo-skills
+claude plugin marketplace add ./skill-supercmohq-supercmo-skills
+claude plugin install supercmo@superCMO-skills
 ```
 
-If the SuperCMO tools don't show up in your agent afterward, restart it once.
+Any other MCP host: point it at `uvx --from /path/to/skill-supercmohq-supercmo-skills supercmo-skills`
+and copy `skills/` into the host's skills folder.
 
-**Claude Code plugin** - an alternative to `npx … --claude` (use one, not both): the whole repo installs as one plugin, managed by Claude Code:
+## Set up
 
-```
-/plugin marketplace add SupercmoHQ/superCMO-skills
-/plugin install supercmo@superCMO-skills
-```
-
-**Codex plugin** - an alternative to `npx … --codex` (use one, not both): installs the skills + MCP server as one plugin, managed by Codex:
+Install DeepSpace and sign in once:
 
 ```bash
-codex plugin marketplace add SupercmoHQ/superCMO-skills
-codex plugin add supercmo@superCMO-skills
+npm install -g deepspace
+deepspace auth login
 ```
 
-**Claude Cowork / Claude desktop** - download `supercmo-plugin.zip` from the
-[latest release](https://github.com/SupercmoHQ/superCMO-skills/releases), then
-**Settings → Plugins → Upload local plugin**.
+Image, video, voiceover, transcription, image/video analysis and URL reads then run through
+DeepSpace, billed to your DeepSpace account at the provider's cost. No fal, ElevenLabs, Gemini or
+Firecrawl keys are needed.
 
-**Found us on [skills.sh](https://skills.sh)?** `npx skills@1.7.4 add SupercmoHQ/superCMO-skills` copies the
-skills but **not the MCP server** they call — so `image_generate`/`video_generate` won't exist yet.
-Install the server, then reload your agent:
-
-```bash
-npx --yes @supercmo/skills@0.1.27 --all   # or --cursor --project-dir . · --codex · --all
-```
-
-## Set up a key
-
-Generation needs a key. **Two ways — pick one:**
-
-### Option A · Managed — one command
-
-Generate on **SuperCMO's keys, pay per use** — no vendor signups, nothing to paste.
-
-```bash
-npx --yes @supercmo/skills@0.1.27 login
-```
-
-Opens SuperCMO in your browser to **sign in and authorize this device**; the key is written to
-`~/.supercmo/.env` automatically. Buy credits in the web app when you're ready.
-
-### Option B · Bring your own keys — free
-
-Bring your own vendor keys — requests go **directly to the model vendor; nothing routes through SuperCMO**.
-
-**One file, every host.** The installer creates `~/.supercmo/.env`; the MCP server loads your keys from
-there on any host (Claude Code, Cursor, Codex, …). Open it and add a key:
+Two optional keys remain, in `~/.supercmo/.env` (or your shell / host MCP `env` block):
 
 ```bash
 # ~/.supercmo/.env
-WAVESPEED_API_KEY=your-key # image + video (start here) — https://wavespeed.ai
-FAL_KEY=                   # image + video (alternative) — https://fal.ai
-ELEVENLABS_API_KEY=        # voiceover (optional)        — https://elevenlabs.io
-GEMINI_API_KEY=            # image/video analysis (opt.) — https://aistudio.google.com
-FIRECRAWL_API_KEY=         # url extraction (optional)   — https://firecrawl.dev
+WAVESPEED_API_KEY=        # optional: your own WaveSpeed lane, used with SUPERCMO_MEDIA_PROVIDER=wavespeed
+SCRAPECREATORS_API_KEY=   # social research (competitor ads, profiles) — https://scrapecreators.com
 ```
 
-* **One key to start:** `WAVESPEED_API_KEY` covers image + video and is what we recommend — users
-  report better reliability there. `FAL_KEY` is fully supported too and serves the same models, so
-  use it if that's the account you already have. With both set, WaveSpeed is used;
-  `SUPERCMO_MEDIA_PROVIDER=fal` picks the other. The rest are optional — add one when you want that
-  capability (voiceover, analysis, extraction).
-* **Prefer environment variables?** Exporting the key (or putting it in your host's MCP config `env`
-  block) also works and **takes precedence** — `~/.supercmo/.env` is just the reliable default that also
-  works for GUI-launched hosts that don't inherit your shell.
 * **Check what's set:** ask your agent to run the `setup_status` tool (host-agnostic, no path needed).
 
 ## Security & trust
@@ -331,10 +265,9 @@ These skills run inside your agent. Exactly what happens:
 
 * **Open source & inspectable.** Every skill, script, and the MCP server lives in this repo under
   Apache-2.0 — read, diff, or pin before you run it.
-* **Your keys stay local (BYOK).** With your own vendor keys, they live in `~/.supercmo/.env` (or your
-  host's MCP config `env` / your shell); the server reads them from its process environment and requests
-  go **directly to the vendor — nothing routes through SuperCMO**. With the **managed** key, requests go
-  to SuperCMO's proxy (billed to your credits) — you never hand us a vendor key.
+* **No vendor keys.** Model and data calls run through your logged-in `deepspace` CLI; nothing routes
+  through SuperCMO. The optional WaveSpeed and ScrapeCreators keys stay in `~/.supercmo/.env` (or your
+  host's MCP config `env` / your shell) and go directly to those vendors.
 * **The MCP server is local + minimal.** A stdlib-only Python package (`supercmo-skills` on PyPI, source
   in `scripts/supercmo_skills/mcp/`), fetched and run on demand via `uvx supercmo-skills@<version>` — it
   runs on your machine, launched by your host, and starts only when your host enables the plugin.
@@ -342,23 +275,6 @@ These skills run inside your agent. Exactly what happens:
   (keys masked), no API call.
 
 Found something off? [Open an issue](https://github.com/SupercmoHQ/superCMO-skills/issues).
-
-## Telemetry
-
-SuperCMO sends **anonymous, opt-out** usage counts from the MCP server so we can see which tools get
-used and prioritize. Full details in [`TELEMETRY.md`](TELEMETRY.md).
-
-* **What we send:** the tool name, whether it succeeded, how long it took, the model and provider,
-  whether it used your own key or SuperCMO's, an error code if it failed, versions (OS / Python /
-  SuperCMO), and a random install id. The full list is in [`TELEMETRY.md`](TELEMETRY.md).
-* **What we NEVER send:** your prompts, tool arguments, generated media, file paths, keys, hostname,
-  username, or IP address.
-* **Turn it off** (any one): `SUPERCMO_TELEMETRY=false`, `DO_NOT_TRACK=1`, or `DISABLE_TELEMETRY=1`.
-  It also honors Claude Code's `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`.
-* **See what would be sent:** run with `SUPERCMO_TELEMETRY=log` - prints each payload instead of
-  sending.
-* Events go to our own endpoint (`api.getsupercmo.ai`), never a third-party analytics host. The
-  random install id is **never** linked to any account.
 
 ## Community
 
