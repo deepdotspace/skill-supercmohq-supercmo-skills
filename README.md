@@ -144,7 +144,7 @@ Works inside **Claude Code, Cursor, Codex, Hermes** - any agent that supports th
 | **The right model, picked for you** | Every AI image/video model works differently and needs different prompting. Knowing that Veo wants one kind of prompt and Kling another — and which to reach for in the first place — is most of the work. SuperCMO's skills already know. You write the brief; it handles the rest. |
 | **Consistency across every shot** | One good clip is easy. Ten clips where the product and the face stay identical is the part that breaks. SuperCMO storyboards before it renders and locks a reference into every generation, so continuity holds across the whole cut. |
 | **Editing included** | It doesn't just hand back a raw 10-second clip. It generates the media, splits long clips, trims footage, adds voiceover, and stitches everything into a finished asset. |
-| **Pay per use, no subscription** | Most marketing tools charge monthly whether you use them or not. This fork runs on your DeepSpace account, billed per use at the provider's cost. No lock-in. |
+| **Pay per use, no subscription** | Most marketing tools charge monthly whether you use them or not. This fork runs on your DeepSpace account, billed per use to your DeepSpace credits. No lock-in. |
 | **Runs where you already work** | Inside Claude Code, Cursor, OpenAI Codex, Hermes, Openclaw, or any agent that supports the Agent Skills spec. Your keys and files stay on your machine. |
 
 ---
@@ -247,7 +247,7 @@ deepspace auth login
 ```
 
 Image, video, voiceover, transcription, image/video analysis and URL reads then run through
-DeepSpace, billed to your DeepSpace account at the provider's cost. No fal, ElevenLabs, Gemini or
+DeepSpace, billed to your DeepSpace credits. No fal, ElevenLabs, Gemini or
 Firecrawl keys are needed.
 
 Two optional keys remain, in `~/.supercmo/.env` (or your shell / host MCP `env` block):

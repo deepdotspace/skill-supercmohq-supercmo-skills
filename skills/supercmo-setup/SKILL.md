@@ -25,7 +25,7 @@ First time through, nothing is set up: go straight to Step 2. Where a working se
 
 ### Step 2: Set up DeepSpace
 
-Image, video, voiceover, transcription, analysis and website reading all run through DeepSpace, billed to the user's DeepSpace account at the provider's cost — no vendor keys. Check `deepspace auth whoami`; if it fails, ask the user to run:
+Image, video, voiceover, transcription, analysis and website reading all run through DeepSpace, billed to the user's DeepSpace credits — no vendor keys. Check `deepspace auth whoami`; if it fails, ask the user to run:
 
 ```bash
 npm install -g deepspace

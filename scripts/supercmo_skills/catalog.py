@@ -700,7 +700,7 @@ ANALYSIS_MODELS = {
         "strengths": "reads an image or a short video and answers about it — product category, "
         "materials, on-pack text, distinctive details, whether a shot is product-only or shows a "
         "face, and a clip's subject, actions, camera/motion, and audio",
-        "price": "metered per token at the provider's cost",
+        "price": "metered per token, billed to DeepSpace credits",
         "routes": [_route("gemini", "google/gemini-3.8-flash", supports={"image", "video", "prompt"})],
     },
 }

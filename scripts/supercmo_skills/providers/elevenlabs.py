@@ -2,7 +2,7 @@
 
 Speech goes through DeepSpace's `elevenlabs/generate-speech`, voices through `elevenlabs/list-voices`,
 and speech-to-text through ElevenLabs Scribe v2 on DeepSpace's fal integration. Usage is billed to
-the user's DeepSpace account at the provider's cost.
+the user's DeepSpace credits.
 
 The vendor takes a voice id, so `voice` is always an id the caller got from list_voices — there is
 no name lookup and no fallback voice. Returns the audio as base64 in the envelope.

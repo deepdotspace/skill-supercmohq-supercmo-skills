@@ -53,7 +53,7 @@ def status(check=False):
             "ready": deepspace,
             "enables": "image, video, speech, transcription, image/video analysis and URL extraction",
             "setup": "npm install -g deepspace && deepspace auth login",
-            "note": "usage is billed to your DeepSpace account at the provider's cost; no vendor keys needed",
+            "note": "usage is billed to your DeepSpace credits; no vendor keys needed",
         },
         "providers": providers,
         "capabilities": capabilities,

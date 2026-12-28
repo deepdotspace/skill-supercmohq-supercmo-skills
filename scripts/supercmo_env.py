@@ -118,7 +118,7 @@ except Exception:   # running from a checkout, not an installed wheel
 
 # --- DeepSpace: model and data calls through the user's logged-in `deepspace` CLI ---------------
 # fal media models (incl. Gemini vision via OpenRouter), ElevenLabs speech and Firecrawl run through DeepSpace, billed to the user's
-# DeepSpace account at the provider's cost, so no vendor keys are needed. Setup:
+# DeepSpace credits, so no vendor keys are needed. Setup:
 #   npm install -g deepspace && deepspace auth login
 DEEPSPACE_SETUP_HINT = ("DeepSpace is not set up. Run `npm install -g deepspace` and then "
                         "`deepspace auth login`, then try again.")

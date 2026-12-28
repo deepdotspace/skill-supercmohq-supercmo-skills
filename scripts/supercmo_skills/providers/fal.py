@@ -10,7 +10,7 @@ Uniform provider contract:
 from the catalog, so the provider owns its own ids + constraints (e.g. max_refs).
 
 Every job goes through DeepSpace's fal integration: `fal/run-model` submits and returns a jobId,
-`fal/get-result` polls it. Usage is billed to the user's DeepSpace account at fal's cost. Local
+`fal/get-result` polls it. Usage is billed to the user's DeepSpace credits. Local
 media rides along as data: URIs.
 """
 import json

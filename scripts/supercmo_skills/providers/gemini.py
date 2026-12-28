@@ -2,7 +2,7 @@
 
 Backs image_analysis / video_analysis via OpenRouter's vision and video routers on DeepSpace's fal
 integration, which serve Gemini Flash. Local media rides along as a data: URI. Usage is billed to
-the user's DeepSpace account at the provider's cost.
+the user's DeepSpace credits.
 """
 import supercmo_env
 
